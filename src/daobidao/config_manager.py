@@ -38,6 +38,13 @@ DEFAULT_CONFIG = {
         "device": "auto",  # "auto" | "cpu" | "cuda" | "coreml"
         "hotwords": [],  # 自定义热词列表
     },
+    "cloud": {
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "api_key": "",
+        "model": "qwen3-asr-flash",
+        "timeout_s": 15.0,
+        "api_style": "auto",  # "auto" | "chat_completions" | "audio_transcriptions"
+    },
     "postprocess": {
         "itn_enabled": True,  # 中文数字转阿拉伯数字 (一二三 -> 123)
         "cjk_latin_spacing": True,  # 中英文/数字间自动加空格
@@ -268,7 +275,7 @@ class ConfigManager:
         """生成带注释的 YAML 配置。"""
         lines = ["# 叨逼叨 (daobidao) - 语音输入配置", ""]
 
-        lines.append("# STT 引擎")
+        lines.append("# STT 引擎: qwen3 (本地模型) 或 cloud (云端 API)")
         lines.append(f"engine: {config.get('engine', 'qwen3')}")
         lines.append("")
 
@@ -338,6 +345,52 @@ class ConfigManager:
             lines.extend(f"  {hw_line}" for hw_line in hw_yaml.splitlines())
         else:
             lines.append("  hotwords: []")
+        lines.append("")
+
+        lines.append("# 云端语音识别 API 配置 (engine: cloud 时生效)")
+        lines.append("cloud:")
+        cloud = config.get("cloud") or {}
+        raw_cloud_timeout = cloud.get("timeout_s", 15.0)
+        try:
+            cloud_timeout = float(raw_cloud_timeout)
+        except (TypeError, ValueError):
+            cloud_timeout = 15.0
+        if not (
+            cloud_timeout == cloud_timeout
+            and abs(cloud_timeout) != float("inf")
+        ):
+            cloud_timeout = 15.0
+        raw_cloud_base_url = cloud.get("base_url")
+        raw_cloud_api_key = cloud.get("api_key")
+        raw_cloud_model = cloud.get("model")
+        raw_cloud_api_style = cloud.get("api_style")
+        cloud_dumped = yaml.safe_dump(
+            {
+                "base_url": (
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                    if raw_cloud_base_url is None
+                    else str(raw_cloud_base_url)
+                ),
+                "api_key": (
+                    "" if raw_cloud_api_key is None else str(raw_cloud_api_key)
+                ),
+                "model": (
+                    "qwen3-asr-flash"
+                    if raw_cloud_model is None
+                    else str(raw_cloud_model)
+                ),
+                "timeout_s": cloud_timeout,
+                "api_style": (
+                    "auto"
+                    if raw_cloud_api_style is None
+                    else str(raw_cloud_api_style)
+                ),
+            },
+            allow_unicode=True,
+            default_flow_style=False,
+            sort_keys=False,
+        ).strip()
+        lines.extend(f"  {c_line}" for c_line in cloud_dumped.splitlines())
         lines.append("")
 
         lines.append(

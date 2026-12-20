@@ -1,6 +1,6 @@
 # 叨逼叨 (daobidao) - 语音输入配置
 
-# STT 引擎
+# STT 引擎: qwen3 (本地模型) 或 cloud (云端 API)
 engine: qwen3
 
 # 快捷键配置（按平台分别设置）
@@ -31,6 +31,16 @@ qwen3:
   device: "auto"
   # 自定义热词(用于引导专有名词识别)
   hotwords: []
+
+# 云端语音识别 API 配置 (engine: cloud 时生效)
+# 支持阿里云百炼 qwen3-asr-flash 或任意 OpenAI 兼容语音转写接口
+cloud:
+  base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  api_key: ""
+  model: "qwen3-asr-flash"
+  timeout_s: 15.0
+  # auto (自动识别) / chat_completions / audio_transcriptions
+  api_style: "auto"
 
 # 文本后处理(ITN 数字转换 / 中英空格 / 大小写 / 替换词典)
 postprocess:

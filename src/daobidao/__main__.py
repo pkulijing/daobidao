@@ -63,6 +63,7 @@ logger = get_logger(__name__)
 _CONFIG_SECTIONS = frozenset(
     {
         "qwen3",
+        "cloud",
         "postprocess",
         "llm_polish",
         "sound",
@@ -90,7 +91,13 @@ def _flatten_config_changes(changes: dict) -> dict:
 def create_stt_engine(config: dict):
     """根据配置创建 STT 引擎。"""
     engine = config.get("engine", "qwen3")
-    engine_config = config.get(engine, {})
+    engine_config = dict(config.get(engine, {}) or {})
+    if engine == "cloud":
+        qw = config.get("qwen3", {}) or {}
+        if "language_mode" not in engine_config and "language_mode" in qw:
+            engine_config["language_mode"] = qw["language_mode"]
+        if "hotwords" not in engine_config and "hotwords" in qw:
+            engine_config["hotwords"] = qw["hotwords"]
 
     from daobidao.stt import create_stt
 
@@ -215,6 +222,8 @@ class WhisperInput:
             "target_variant": None,
             "error": None,
         }
+        self._pending_engine: str | None = None
+        self._on_engine_rollback = None
 
         # 模型下载管理(36 轮)— 设置页"模型管理"区域走它
         from daobidao.stt.qwen3._download_manager import DownloadManager
@@ -232,8 +241,9 @@ class WhisperInput:
             casing_manager=self.casing_dict_manager,
         )
         self._stream_emitted_text: str = ""
-        # 一次按键 → 说话 → 松手周期的引擎私有状态
+        # 一次按键 → 说话 → 松手周期的引擎私有状态与绑定的 STT 实例
         self._stream_state = None
+        self._stream_stt = None
         # PortAudio 线程回调的 float32 chunk 累积器;凑够 ~2s 再触发 stream_step
         self._stream_audio_buffer: list[np.ndarray] = []
         self._stream_audio_samples = 0
@@ -256,6 +266,10 @@ class WhisperInput:
     def set_overlay(self, overlay) -> None:
         """设置录音浮窗实例。"""
         self._overlay = overlay
+
+    def set_engine_rollback_callback(self, callback) -> None:
+        """注册引擎切换失败时的持久化回滚回调 ``(failed, prev) -> None``。"""
+        self._on_engine_rollback = callback
 
     def _notify_status(self, status: str) -> None:
         """通知状态变化。"""
@@ -319,8 +333,9 @@ class WhisperInput:
 
         if self._should_stream():
             # 流式路径:init state,开启流式录音,由 on_chunk 驱动
+            stream_stt = self.stt
             try:
-                init_fn = self.stt.init_stream_state
+                init_fn = stream_stt.init_stream_state
                 repl_keys = tuple(self.postprocessor.config.replacements.keys())
                 if (
                     repl_keys
@@ -330,9 +345,11 @@ class WhisperInput:
                     self._stream_state = init_fn(replacement_keys=repl_keys)
                 else:
                     self._stream_state = init_fn()
+                self._stream_stt = stream_stt
             except Exception:
                 logger.exception("stream_init_failed")
                 self._stream_state = None
+                self._stream_stt = None
                 # 回落:按离线路径录
                 try:
                     self.recorder.start()
@@ -346,6 +363,7 @@ class WhisperInput:
             except MicUnavailableError as exc:
                 # init_stream_state 已 set 但录音没起来 → 撤掉
                 self._stream_state = None
+                self._stream_stt = None
                 self._show_mic_offline_warning(exc.reason, exc.detail)
         else:
             try:
@@ -472,6 +490,7 @@ class WhisperInput:
         # 流式状态清理(_finalize_stream_session 也做这事,但这里走的是
         # device_lost 短路路径,不能等 release 来 finalize)
         self._stream_state = None
+        self._stream_stt = None
         self._reset_stream_accumulator()
         self._processing = False
         # 浮窗错误态 + 日志归因
@@ -531,7 +550,8 @@ class WhisperInput:
             return
 
         try:
-            evt = self.stt.stream_step(
+            stream_stt = self._stream_stt or self.stt
+            evt = stream_stt.stream_step(
                 audio_chunk, self._stream_state, is_last=is_last
             )
         except StreamingKVOverflowError:
@@ -570,6 +590,7 @@ class WhisperInput:
     def _finalize_stream_session(self) -> None:
         """流式 session 结束:清状态 + 恢复浮窗 ready。"""
         self._stream_state = None
+        self._stream_stt = None
         self._reset_stream_accumulator()
         self._stream_emitted_text = ""
         self._processing = False
@@ -604,6 +625,14 @@ class WhisperInput:
         self._worker_thread.join(timeout=timeout)
         self._worker_thread = None
 
+    def _current_engine(self) -> str:
+        """返回当前活跃 STT 实例的引擎名（严格匹配，避免 MagicMock 误判）。"""
+        return (
+            "cloud"
+            if getattr(self.stt, "engine_name", None) == "cloud"
+            else "qwen3"
+        )
+
     def _process(self, wav_data: bytes) -> None:
         """处理识别和输入（在后台线程中运行）。"""
         try:
@@ -618,9 +647,10 @@ class WhisperInput:
                 type_text(text)
             else:
                 logger.warning("no_text_recognized", message=t("main.no_text"))
-        except Exception:
+        except Exception as exc:
             logger.exception(
-                "recognize_failed", message=t("main.recognize_fail", error="")
+                "recognize_failed",
+                message=t("main.recognize_fail", error=str(exc)),
             )
         finally:
             self._processing = False
@@ -635,13 +665,54 @@ class WhisperInput:
             target = target[p]
         target[parts[-1]] = value
 
+    def _apply_active_stt_configure(
+        self,
+        active_stt,
+        active_engine: str,
+        flat: dict,
+        cloud_cfg: dict,
+        qw_cfg: dict,
+    ) -> None:
+        """按活跃实例的真实引擎类型调用 configure()，避免跨引擎参数错配。"""
+        cfg_fn = getattr(active_stt, "configure", None)
+        if not callable(cfg_fn):
+            return
+        if active_engine == "cloud":
+            if any(
+                k.startswith("cloud.")
+                or k in ("qwen3.language_mode", "qwen3.hotwords")
+                for k in flat
+            ):
+                cfg_fn(
+                    base_url=cloud_cfg.get("base_url"),
+                    api_key=cloud_cfg.get("api_key"),
+                    model=cloud_cfg.get("model"),
+                    timeout_s=cloud_cfg.get("timeout_s"),
+                    api_style=cloud_cfg.get("api_style"),
+                    language_mode=qw_cfg.get("language_mode"),
+                    hotwords=qw_cfg.get("hotwords"),
+                )
+        elif "qwen3.language_mode" in flat or "qwen3.hotwords" in flat:
+            cfg_fn(
+                language_mode=qw_cfg.get("language_mode"),
+                hotwords=qw_cfg.get("hotwords"),
+            )
+
     def on_config_changed(self, changes: dict) -> None:
         """设置页面保存后回调，即时更新可热更新的配置。"""
         flat = _flatten_config_changes(changes)
-        old_device = self.config.get("qwen3", {}).get("device", "auto")
-        for k, v in flat.items():
-            if isinstance(k, str) and "." in k:
-                self._apply_config_update(k, v)
+        with self._stt_switch_lock:
+            old_engine = self._current_engine()
+            old_device = self.config.get("qwen3", {}).get("device", "auto")
+            for k, v in flat.items():
+                if isinstance(k, str) and "." in k:
+                    self._apply_config_update(k, v)
+                elif isinstance(k, str):
+                    self.config[k] = v
+            target_engine = self.config.get("engine", "qwen3")
+            cloud_cfg = dict(self.config.get("cloud", {}) or {})
+            qw_cfg = dict(self.config.get("qwen3", {}) or {})
+            active_stt = self.stt
         if "sound.enabled" in flat:
             self.sound_enabled = flat["sound.enabled"]
             key = "main.sound_on" if self.sound_enabled else "main.sound_off"
@@ -677,26 +748,39 @@ class WhisperInput:
             )
         if "ui.language" in flat:
             set_language(flat["ui.language"])
-        if "qwen3.variant" in flat or "qwen3.device" in flat:
-            target_variant = flat.get(
-                "qwen3.variant",
-                self.config.get("qwen3", {}).get("variant", "0.6B"),
+
+        engine_changed = "engine" in flat and target_engine != old_engine
+        if engine_changed:
+            self._switch_stt_engine(
+                target_engine,
+                pending_flat=flat,
+                cloud_snapshot=cloud_cfg,
+                qw_snapshot=qw_cfg,
             )
-            device_changed = (
-                "qwen3.device" in flat and flat["qwen3.device"] != old_device
+        elif old_engine == "cloud":
+            self._apply_active_stt_configure(
+                active_stt, "cloud", flat, cloud_cfg, qw_cfg
             )
-            force_reload = "qwen3.device" in flat and (
-                device_changed or "qwen3.variant" not in flat
-            )
-            self._switch_stt_variant(target_variant, force_reload=force_reload)
-        if "qwen3.language_mode" in flat or "qwen3.hotwords" in flat:
-            cfg_fn = getattr(self.stt, "configure", None)
-            if callable(cfg_fn):
-                qw = self.config.get("qwen3", {})
-                cfg_fn(
-                    language_mode=qw.get("language_mode"),
-                    hotwords=qw.get("hotwords"),
+        else:
+            if "qwen3.variant" in flat or "qwen3.device" in flat:
+                target_variant = flat.get(
+                    "qwen3.variant",
+                    qw_cfg.get("variant", "0.6B"),
                 )
+                device_changed = (
+                    "qwen3.device" in flat
+                    and flat["qwen3.device"] != old_device
+                )
+                force_reload = "qwen3.device" in flat and (
+                    device_changed or "qwen3.variant" not in flat
+                )
+                self._switch_stt_variant(
+                    target_variant, force_reload=force_reload
+                )
+            self._apply_active_stt_configure(
+                active_stt, "qwen3", flat, cloud_cfg, qw_cfg
+            )
+
         if any(
             k == "qwen3.hotwords"
             or k.startswith(("postprocess.", "llm_polish."))
@@ -734,13 +818,30 @@ class WhisperInput:
         回退 0.6B 再试一次(更小、更可能已在本地),**不改持久化配置**。
         都失败 → 返 False 跳过 preload,让用户进设置页处理。
         """
-        configured = getattr(self.stt, "variant", None)
+        if self._current_engine() == "cloud":
+            logger.info("model_preload_start", message=t("main.preload"))
+            try:
+                self.stt.load()
+            except Exception as exc:
+                logger.warning(
+                    "preload_failed",
+                    engine="cloud",
+                    error=repr(exc),
+                    message=f"Cloud ASR load failed: {exc}",
+                )
+                self._notify_status("ready")
+                return False
+            self._notify_status("ready")
+            return True
+
+        local_stt = self.stt
+        configured = getattr(local_stt, "variant", None)
         logger.info("model_preload_start", message=t("main.preload"))
         try:
             # 占住下载槽位:load() 没命中缓存时自己会下,期间设置页点「下载」
             # 会被挡成 busy,避免两份 snapshot_download 并发写同一 cache。
             with self.download_manager.loading(configured):
-                self.stt.load()
+                local_stt.load()
         except Exception as exc:
             logger.warning(
                 "preload_failed",
@@ -753,16 +854,23 @@ class WhisperInput:
                 return False
 
         self.download_manager.set_cache_root(
-            getattr(self.stt, "cache_root", None)
+            getattr(local_stt, "cache_root", None)
         )
         self._notify_status("ready")
         return True
 
     def _fallback_to_0_6b(self) -> bool:
         """配置的 variant load 失败后,拿 0.6B 再试一次。成功才换 self.stt。"""
+        with self._stt_switch_lock:
+            if (
+                self._current_engine() == "cloud"
+                or self.config.get("engine", "qwen3") == "cloud"
+            ):
+                return False
+            qw = dict(self.config.get("qwen3", {}) or {})
+
         from daobidao.stt.qwen3 import Qwen3ASRSTT
 
-        qw = self.config.get("qwen3", {})
         fallback = Qwen3ASRSTT(variant="0.6B")
         cfg_fn = getattr(fallback, "configure", None)
         if callable(cfg_fn):
@@ -782,6 +890,11 @@ class WhisperInput:
             )
             return False
         with self._stt_switch_lock:
+            if (
+                self._current_engine() == "cloud"
+                or self.config.get("engine", "qwen3") == "cloud"
+            ):
+                return False
             latest_qw = self.config.get("qwen3", {})
             if callable(cfg_fn):
                 cfg_fn(
@@ -802,6 +915,171 @@ class WhisperInput:
         """返回当前切换状态的浅拷贝,供 settings_server 查询。"""
         with self._stt_switch_lock:
             return dict(self._stt_switch_state)
+
+    def _switch_stt_engine(
+        self,
+        new_engine: str,
+        *,
+        pending_flat: dict | None = None,
+        cloud_snapshot: dict | None = None,
+        qw_snapshot: dict | None = None,
+    ) -> None:
+        """在后台线程切换 STT 引擎(qwen3 <-> cloud),完成后原子替换 self.stt。"""
+        configure_now = None
+        with self._stt_switch_lock:
+            current_engine = self._current_engine()
+            target_variant = (
+                "cloud"
+                if new_engine == "cloud"
+                else self.config.get("qwen3", {}).get("variant", "0.6B")
+            )
+            if self._stt_switch_state["switching"]:
+                self.config["engine"] = self._pending_engine or current_engine
+                logger.warning(
+                    "stt_switch_already_in_progress",
+                    target=self._stt_switch_state["target_variant"],
+                )
+                return
+            if new_engine == current_engine:
+                if pending_flat:
+                    configure_now = (
+                        self.stt,
+                        current_engine,
+                        cloud_snapshot
+                        if cloud_snapshot is not None
+                        else dict(self.config.get("cloud", {}) or {}),
+                        qw_snapshot
+                        if qw_snapshot is not None
+                        else dict(self.config.get("qwen3", {}) or {}),
+                    )
+                else:
+                    return
+            else:
+                rollback_engine = current_engine
+                self._pending_engine = new_engine
+                self._stt_switch_state.update(
+                    switching=True,
+                    target_variant=target_variant,
+                    error=None,
+                )
+
+        if configure_now is not None:
+            active_stt, active_eng, c_cfg, q_cfg = configure_now
+            self._apply_active_stt_configure(
+                active_stt, active_eng, pending_flat or {}, c_cfg, q_cfg
+            )
+            return
+
+        logger.info(
+            "stt_engine_switch_start",
+            from_engine=rollback_engine,
+            to_engine=new_engine,
+        )
+
+        def _worker() -> None:
+            import gc
+
+            try:
+                if new_engine == "cloud":
+                    with self._stt_switch_lock:
+                        cfg_snap = {
+                            **self.config,
+                            "engine": "cloud",
+                            "cloud": dict(self.config.get("cloud", {}) or {}),
+                            "qwen3": dict(self.config.get("qwen3", {}) or {}),
+                        }
+                    new_stt = create_stt_engine(cfg_snap)
+                    new_stt.load()
+                    with self._stt_switch_lock:
+                        latest_cloud = dict(self.config.get("cloud", {}) or {})
+                        latest_qw = dict(self.config.get("qwen3", {}) or {})
+                        cfg_fn = getattr(new_stt, "configure", None)
+                        if callable(cfg_fn):
+                            cfg_fn(
+                                base_url=latest_cloud.get("base_url"),
+                                api_key=latest_cloud.get("api_key"),
+                                model=latest_cloud.get("model"),
+                                timeout_s=latest_cloud.get("timeout_s"),
+                                api_style=latest_cloud.get("api_style"),
+                                language_mode=latest_qw.get(
+                                    "language_mode", "mixed"
+                                ),
+                                hotwords=latest_qw.get("hotwords", []),
+                            )
+                        old_stt = self.stt
+                        self.stt = new_stt
+                        self._pending_engine = None
+                        self._stt_switch_state.update(
+                            switching=False,
+                            target_variant=None,
+                            error=None,
+                        )
+                    del old_stt
+                    gc.collect()
+                elif new_engine == "qwen3":
+                    from daobidao.stt.qwen3 import Qwen3ASRSTT
+
+                    with self._stt_switch_lock:
+                        qw = dict(self.config.get("qwen3", {}) or {})
+                    new_stt = Qwen3ASRSTT(variant=target_variant)
+                    cfg_fn = getattr(new_stt, "configure", None)
+                    if callable(cfg_fn):
+                        cfg_fn(
+                            language_mode=qw.get("language_mode", "mixed"),
+                            hotwords=qw.get("hotwords", []),
+                        )
+                    if "device" in qw:
+                        new_stt.device = qw["device"]
+                    with self.download_manager.loading(target_variant):
+                        new_stt.load()
+                    # 先写入 cache_root 再放开 switching=False，避免前端刷新误报未下载
+                    self.download_manager.set_cache_root(
+                        getattr(new_stt, "cache_root", None)
+                    )
+                    with self._stt_switch_lock:
+                        latest_qw = dict(self.config.get("qwen3", {}) or {})
+                        if callable(cfg_fn):
+                            cfg_fn(
+                                language_mode=latest_qw.get(
+                                    "language_mode", "mixed"
+                                ),
+                                hotwords=latest_qw.get("hotwords", []),
+                            )
+                        old_stt = self.stt
+                        self.stt = new_stt
+                        self._pending_engine = None
+                        self._stt_switch_state.update(
+                            switching=False,
+                            target_variant=None,
+                            error=None,
+                        )
+                    del old_stt
+                    gc.collect()
+                else:
+                    create_stt_engine({**self.config, "engine": new_engine})
+                    return
+
+                logger.info("stt_engine_switch_done", to_engine=new_engine)
+            except Exception as exc:
+                logger.exception(
+                    "stt_engine_switch_failed", to_engine=new_engine
+                )
+                with self._stt_switch_lock:
+                    self._pending_engine = None
+                    self.config["engine"] = rollback_engine
+                    self._stt_switch_state.update(
+                        switching=False,
+                        target_variant=None,
+                        error=str(exc),
+                    )
+                cb = self._on_engine_rollback
+                if callable(cb):
+                    try:
+                        cb(new_engine, rollback_engine)
+                    except Exception:
+                        logger.exception("engine_rollback_callback_failed")
+
+        threading.Thread(target=_worker, name="stt-switch", daemon=True).start()
 
     def _switch_stt_variant(
         self, new_variant: str, *, force_reload: bool = False
@@ -1115,6 +1393,13 @@ def main():
 
     # 创建主控制器
     wi = WhisperInput(config)
+
+    def _rollback_engine(failed_engine: str, prev_engine: str) -> None:
+        if config_mgr.get("engine") == failed_engine:
+            config_mgr.set("engine", prev_engine)
+            config_mgr.save()
+
+    wi.set_engine_rollback_callback(_rollback_engine)
     wi.start_worker()
 
     # 启动设置服务器

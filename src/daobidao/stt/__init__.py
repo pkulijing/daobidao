@@ -2,6 +2,7 @@
 
 当前引擎:
   - qwen3: Qwen3-ASR int8 ONNX (0.6B / 1.7B 两款 variant),默认 0.6B
+  - cloud: 云端 API (DashScope qwen3-asr-flash / OpenAI 兼容接口)
 
 **懒加载原则**:本包的 __init__.py 刻意不做任何 eager 导入 —— numpy /
 onnxruntime / modelscope / tokenizers 的 import 成本留给真正需要推理时再
@@ -23,6 +24,10 @@ def create_stt(engine: str, config: dict) -> BaseSTT:
             if opt in config:
                 kwargs[opt] = config[opt]
         return Qwen3ASRSTT(variant=variant, **kwargs)
+    if engine == "cloud":
+        from daobidao.stt.cloud import CloudASRSTT
+
+        return CloudASRSTT.from_dict(config)
     from daobidao.i18n import t
 
     raise ValueError(t("stt.unknown_engine", engine=engine))

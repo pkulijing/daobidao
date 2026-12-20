@@ -596,3 +596,129 @@ def test_llm_test_validates_dict_and_drops_saved_key_on_base_url_change(
     )
     assert status == 200
     assert seen_keys == ["", "sk-secret"]
+
+
+def test_cloud_stt_test_endpoint_validates_and_guards_saved_key(
+    running_server, monkeypatch
+):
+    host, port, mgr = running_server
+    mgr.set(
+        "cloud.base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    )
+    mgr.set("cloud.api_key", "sk-cloud-secret")
+    mgr.save()
+
+    seen_cfgs = []
+
+    def fake_probe(cfg):
+        seen_cfgs.append(cfg)
+        return True, f"{cfg.model}:ok"
+
+    monkeypatch.setattr(
+        "daobidao.stt.cloud.probe_cloud_connection",
+        fake_probe,
+    )
+
+    for bad_body in (b"{bad", b"[]", b"null", b'"str"'):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/stt/cloud/test",
+            body=bad_body,
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 400
+        conn.close()
+
+    # Changing base_url without explicit api_key MUST drop saved api_key
+    status, data = _request(
+        "POST",
+        host,
+        port,
+        "/api/stt/cloud/test",
+        body={
+            "base_url": "https://attacker.example/v1",
+            "model": "qwen3-asr-flash",
+        },
+    )
+    assert status == 200
+    assert json.loads(data) == {"ok": True, "message": "qwen3-asr-flash:ok"}
+    assert seen_cfgs[-1].api_key == ""
+
+    # Same base_url without api_key keeps saved api_key
+    status, _ = _request(
+        "POST",
+        host,
+        port,
+        "/api/stt/cloud/test",
+        body={
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/",
+            "model": "qwen3-asr-flash",
+        },
+    )
+    assert status == 200
+    assert seen_cfgs[-1].api_key == "sk-cloud-secret"
+
+
+def test_post_api_config_saves_cloud_engine_and_fields(running_server):
+    host, port, mgr = running_server
+    status, _ = _request(
+        "POST",
+        host,
+        port,
+        "/api/config",
+        body={
+            "engine": "cloud",
+            "cloud.base_url": "https://api.groq.com/openai/v1",
+            "cloud.api_key": "gsk-123",
+            "cloud.model": "whisper-large-v3-turbo",
+            "cloud.timeout_s": 20.0,
+        },
+    )
+    assert status == 200
+    mgr.load()
+    assert mgr.get("engine") == "cloud"
+    assert mgr.get("cloud.base_url") == "https://api.groq.com/openai/v1"
+    assert mgr.get("cloud.api_key") == "gsk-123"
+    assert mgr.get("cloud.model") == "whisper-large-v3-turbo"
+    assert mgr.get("cloud.timeout_s") == 20.0
+
+
+def test_save_config_engine_and_reset_return_409_while_switching(
+    tmp_path, autostart_state, monkeypatch
+):
+    monkeypatch.setattr(ss.os, "kill", lambda *a, **kw: None)
+    monkeypatch.setattr(ss.os, "execv", lambda *a, **kw: None)
+
+    config_mgr = ConfigManager(config_path=str(tmp_path / "c.yaml"))
+    port = _free_port()
+    server = ss.SettingsServer(
+        config_mgr,
+        port=port,
+        stt_switch_status_getter=lambda: {
+            "switching": True,
+            "target_variant": "1.7B",
+            "error": None,
+        },
+    )
+    server.start()
+    try:
+        status, data = _request(
+            "POST",
+            "127.0.0.1",
+            port,
+            "/api/config",
+            body={"engine": "cloud", "cloud.model": "qwen3-asr-flash"},
+        )
+        assert status == 409
+        assert json.loads(data)["error"] == "switch_in_progress"
+        config_mgr.load()
+        assert config_mgr.get("engine") == "qwen3"
+
+        status_reset, _ = _request(
+            "POST", "127.0.0.1", port, "/api/config/reset"
+        )
+        assert status_reset == 409
+    finally:
+        server.stop()

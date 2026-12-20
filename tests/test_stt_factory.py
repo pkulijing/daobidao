@@ -22,6 +22,24 @@ def test_create_qwen3_default_variant():
     mock_cls.assert_called_once_with(variant="0.6B")
 
 
+def test_create_cloud_returns_cloud_stt():
+    from daobidao.stt.cloud import CloudASRSTT
+
+    stt = create_stt(
+        "cloud",
+        {
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "gsk-abc",
+            "model": "whisper-large-v3-turbo",
+            "hotwords": ["daobidao"],
+        },
+    )
+    assert isinstance(stt, CloudASRSTT)
+    assert stt.config.base_url == "https://api.groq.com/openai/v1"
+    assert stt.config.model == "whisper-large-v3-turbo"
+    assert stt.config.hotwords == ["daobidao"]
+
+
 def test_create_stt_unknown_engine_raises():
     # Old "sensevoice" engine name must now be rejected — migration in
     # ConfigManager should have rewritten it, but if a user edits config

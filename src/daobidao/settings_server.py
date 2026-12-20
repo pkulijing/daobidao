@@ -182,14 +182,29 @@ class _SettingsHandler(BaseHTTPRequestHandler):
             self._handle_casing_dict_refresh()
         elif self.path == "/api/llm/test":
             self._handle_llm_test()
+        elif self.path == "/api/stt/cloud/test":
+            self._handle_cloud_stt_test()
         else:
             self.send_error(404)
+
+    def _is_stt_switching(self) -> bool:
+        getter = getattr(self.server, "stt_switch_status_getter", None)
+        if getter is None:
+            return False
+        try:
+            return bool((getter() or {}).get("switching"))
+        except Exception:
+            return False
 
     def _handle_save_config(self) -> None:
         try:
             data = json.loads(self._read_body())
         except (json.JSONDecodeError, ValueError):
             self._send_json({"error": t("server.invalid_json")}, 400)
+            return
+
+        if "engine" in data and self._is_stt_switching():
+            self._send_json({"error": "switch_in_progress"}, 409)
             return
 
         config_mgr: ConfigManager = self.server.config_manager
@@ -208,6 +223,10 @@ class _SettingsHandler(BaseHTTPRequestHandler):
 
     def _handle_reset_config(self) -> None:
         from daobidao.config_manager import DEFAULT_CONFIG
+
+        if self._is_stt_switching():
+            self._send_json({"error": "switch_in_progress"}, 409)
+            return
 
         config_mgr: ConfigManager = self.server.config_manager
         on_config_changed = self.server.on_config_changed
@@ -362,6 +381,37 @@ class _SettingsHandler(BaseHTTPRequestHandler):
         base_cfg.update({k: v for k, v in override.items() if v is not None})
         cfg = LLMPolishConfig.from_dict(base_cfg)
         ok, message = probe_llm_connection(cfg)
+        self._send_json({"ok": ok, "message": message})
+
+    def _handle_cloud_stt_test(self) -> None:
+        """测试云端语音识别 API 连接(支持未保存的表单草稿覆盖配置)。"""
+        from daobidao.stt.cloud import CloudASRConfig, probe_cloud_connection
+
+        raw_body = self._read_body()
+        override: dict = {}
+        if raw_body:
+            try:
+                override = json.loads(raw_body)
+            except (json.JSONDecodeError, ValueError):
+                self._send_json({"error": t("server.invalid_json")}, 400)
+                return
+            if not isinstance(override, dict):
+                self._send_json({"error": t("server.invalid_json")}, 400)
+                return
+
+        config_mgr: ConfigManager = self.server.config_manager
+        base_cfg = dict(config_mgr.config.get("cloud") or {})
+        saved_url = str(base_cfg.get("base_url") or "").strip().rstrip("/")
+        req_url = override.get("base_url")
+        if (
+            req_url is not None
+            and str(req_url).strip().rstrip("/") != saved_url
+            and ("api_key" not in override or override["api_key"] is None)
+        ):
+            base_cfg["api_key"] = ""
+        base_cfg.update({k: v for k, v in override.items() if v is not None})
+        cfg = CloudASRConfig.from_dict(base_cfg)
+        ok, message = probe_cloud_connection(cfg)
         self._send_json({"ok": ok, "message": message})
 
     def _handle_stt_switch_status(self) -> None:

@@ -190,3 +190,242 @@ def test_switch_status_target_variant_during_switch(wi: WhisperInput):
 
         unblock.set()
         _wait_until_not_switching(wi)
+
+
+def test_switch_engine_qwen3_to_cloud_and_configure_in_place(wi: WhisperInput):
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+
+    with patch(
+        "daobidao.__main__.create_stt_engine", return_value=cloud_stt
+    ) as mock_factory:
+        wi.on_config_changed(
+            {
+                "engine": "cloud",
+                "cloud.base_url": "https://proxy.example.com/v1",
+                "cloud.api_key": "sk-live",
+                "cloud.model": "qwen3-asr-flash",
+                "cloud.timeout_s": 20.0,
+            }
+        )
+        status = _wait_until_not_switching(wi)
+
+    assert status == {
+        "switching": False,
+        "target_variant": None,
+        "error": None,
+    }
+    mock_factory.assert_called_once()
+    cloud_stt.load.assert_called_once()
+    assert wi.stt is cloud_stt
+    assert wi.config["engine"] == "cloud"
+
+    # Updating cloud fields or shared hotwords updates in-place without reload
+    cloud_stt.configure.reset_mock()
+    with patch("daobidao.stt.qwen3.Qwen3ASRSTT") as mock_local:
+        wi.on_config_changed(
+            {
+                "cloud.model": "whisper-large-v3-turbo",
+                "qwen3.hotwords": ["Rust"],
+            }
+        )
+        # Changing qwen3.variant while on cloud MUST NOT load local ONNX
+        wi.on_config_changed({"qwen3.variant": "1.7B"})
+
+    mock_local.assert_not_called()
+    assert cloud_stt.configure.call_count == 1
+    assert cloud_stt.configure.call_args.kwargs["model"] == (
+        "whisper-large-v3-turbo"
+    )
+    assert cloud_stt.configure.call_args.kwargs["hotwords"] == ["Rust"]
+
+
+def test_switch_engine_cloud_back_to_qwen3_and_reset(wi: WhisperInput):
+    from daobidao.config_manager import DEFAULT_CONFIG
+
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+    wi.stt = cloud_stt
+    wi.config["engine"] = "cloud"
+    wi.config["qwen3"] = {"variant": "1.7B", "language_mode": "en"}
+
+    local_stt = MagicMock()
+    local_stt.variant = "1.7B"
+    local_stt.cache_root = None
+
+    with patch(
+        "daobidao.stt.qwen3.Qwen3ASRSTT", return_value=local_stt
+    ) as mock_cls:
+        wi.on_config_changed({"engine": "qwen3"})
+        status = _wait_until_not_switching(wi)
+
+    mock_cls.assert_called_once_with(variant="1.7B")
+    local_stt.load.assert_called_once()
+    assert wi.stt is local_stt
+    assert status == {
+        "switching": False,
+        "target_variant": None,
+        "error": None,
+    }
+
+    # Resetting full DEFAULT_CONFIG from cloud switches back to local 0.6B
+    wi.stt = cloud_stt
+    wi.config["engine"] = "cloud"
+    reset_local = MagicMock()
+    reset_local.variant = "0.6B"
+    reset_local.cache_root = None
+
+    with patch(
+        "daobidao.stt.qwen3.Qwen3ASRSTT", return_value=reset_local
+    ) as mock_cls:
+        wi.on_config_changed(DEFAULT_CONFIG)
+        status = _wait_until_not_switching(wi)
+
+    mock_cls.assert_called_once_with(variant="0.6B")
+    assert wi.stt is reset_local
+    assert status["error"] is None
+
+
+def test_create_stt_engine_cloud_integration():
+    """真实调用 create_stt_engine('cloud') 验证跨节装配且不污染原 dict。"""
+    from daobidao.__main__ import create_stt_engine
+    from daobidao.stt.cloud import CloudASRSTT
+
+    cloud_dict = {
+        "base_url": "https://proxy.example.com/v1",
+        "api_key": "sk-test",
+        "model": "whisper-large-v3-turbo",
+    }
+    config = {
+        "engine": "cloud",
+        "cloud": cloud_dict,
+        "qwen3": {"language_mode": "en", "hotwords": ["Rust", "daobidao"]},
+    }
+    stt = create_stt_engine(config)
+    assert isinstance(stt, CloudASRSTT)
+    assert stt.engine_name == "cloud"
+    assert stt.supports_streaming is False
+    assert stt.config.language_mode == "en"
+    assert stt.config.hotwords == ["Rust", "daobidao"]
+    assert "hotwords" not in cloud_dict
+    assert "language_mode" not in cloud_dict
+
+
+def test_on_config_changed_routes_by_active_stt_not_target_engine(
+    wi: WhisperInput,
+):
+    """self.config['engine']=='cloud' 但 self.stt 仍是 Qwen3ASRSTT 时，
+    改 cloud.* / hotwords 不能向 Qwen3ASRSTT.configure 传云端关键字参数。
+    """
+    from daobidao.stt.qwen3 import Qwen3ASRSTT
+
+    real_qwen = MagicMock(spec=Qwen3ASRSTT)
+    real_qwen.variant = "0.6B"
+
+    def strict_configure(*, language_mode=None, hotwords=None):
+        return (language_mode, hotwords)
+
+    real_qwen.configure.side_effect = strict_configure
+    wi.stt = real_qwen
+    wi.config["engine"] = "cloud"
+
+    wi.on_config_changed(
+        {"cloud.model": "whisper-large-v3-turbo", "qwen3.hotwords": ["Rust"]}
+    )
+    real_qwen.configure.assert_called_once_with(
+        language_mode=None, hotwords=["Rust"]
+    )
+
+
+def test_switch_engine_failure_rolls_back_config_and_invokes_callback(
+    wi: WhisperInput,
+):
+    """engine 切换失败时必须回滚 self.config['engine'] 并通知持久化回调。"""
+    rollbacks: list[tuple[str, str]] = []
+    wi.set_engine_rollback_callback(
+        lambda failed, prev: rollbacks.append((failed, prev))
+    )
+
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+    wi.stt = cloud_stt
+    wi.config["engine"] = "cloud"
+
+    with patch(
+        "daobidao.stt.qwen3.Qwen3ASRSTT",
+        side_effect=RuntimeError("offline"),
+    ):
+        wi.on_config_changed({"engine": "qwen3"})
+        status = _wait_until_not_switching(wi)
+
+    assert wi.stt is cloud_stt
+    assert wi.config["engine"] == "cloud"
+    assert rollbacks == [("qwen3", "cloud")]
+    assert "offline" in status["error"]
+
+
+def test_combo_engine_update_applies_fields_when_switch_just_finished(
+    wi: WhisperInput,
+):
+    """若切换刚刚完成导致 _switch_stt_engine 命中 same-engine，
+    组合请求里的 cloud.model 等字段仍应原地 configure() 生效。
+    """
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+    wi.stt = cloud_stt
+    wi.config["engine"] = "cloud"
+
+    # 模拟锁外看到 old_engine='qwen3'，进 _switch_stt_engine 时已是 'cloud'
+    calls = {"n": 0}
+    real_current = wi._current_engine
+
+    def racing_current():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "qwen3"
+        return real_current()
+
+    with patch.object(wi, "_current_engine", side_effect=racing_current):
+        wi.on_config_changed(
+            {"engine": "cloud", "cloud.model": "m2", "qwen3.hotwords": ["Go"]}
+        )
+
+    cloud_stt.configure.assert_called_once()
+    assert cloud_stt.configure.call_args.kwargs["model"] == "m2"
+    assert cloud_stt.configure.call_args.kwargs["hotwords"] == ["Go"]
+
+
+def test_in_flight_streaming_survives_switch_to_cloud(
+    wi: WhisperInput, monkeypatch
+):
+    """流式录音期间切到 cloud，本轮 stream_step 仍走启动流式时的本地引擎。"""
+    import numpy as np
+
+    from daobidao.stt.base import StreamEvent
+
+    local_stt = MagicMock()
+    local_stt.supports_streaming = True
+    local_stt.variant = "0.6B"
+    local_stt.stream_step.return_value = StreamEvent(
+        committed_delta="你好", pending_text="", is_final=True
+    )
+    wi.stt = local_stt
+    wi._stream_stt = local_stt
+    wi._stream_state = {"fake": True}
+
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+    cloud_stt.supports_streaming = False
+    cloud_stt.stream_step.side_effect = NotImplementedError
+
+    pasted: list[str] = []
+    monkeypatch.setattr("daobidao.__main__.type_text", pasted.append)
+
+    # 模拟录音中途 self.stt 已热切换到 cloud
+    wi.stt = cloud_stt
+    wi._do_stream_step(np.zeros(1600, dtype=np.float32), is_last=True)
+
+    local_stt.stream_step.assert_called_once()
+    cloud_stt.stream_step.assert_not_called()
+    assert pasted == ["你好"]
+    assert wi._stream_stt is None

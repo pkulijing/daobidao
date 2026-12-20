@@ -120,3 +120,61 @@ def test_preload_no_double_attempt_when_configured_is_already_0_6b(
 
     assert ok is False
     mock_cls.assert_not_called()
+
+
+def test_preload_cloud_engine_skips_download_manager_and_fallback(wi):
+    """cloud 引擎 preload 直接调用 load(),不走 download_manager 或 0.6B 回退。"""
+    wi.stt.engine_name = "cloud"
+
+    with (
+        patch.object(wi.download_manager, "loading") as mock_loading,
+        patch("daobidao.stt.qwen3.Qwen3ASRSTT") as mock_qwen,
+    ):
+        ok = wi.preload_model()
+
+    assert ok is True
+    wi.stt.load.assert_called_once()
+    mock_loading.assert_not_called()
+    mock_qwen.assert_not_called()
+
+    wi.stt.load.side_effect = RuntimeError("cloud error")
+    with patch("daobidao.stt.qwen3.Qwen3ASRSTT") as mock_qwen:
+        ok = wi.preload_model()
+
+    assert ok is False
+    mock_qwen.assert_not_called()
+
+
+def test_preload_does_not_overwrite_cloud_or_lose_cache_root(wi):
+    """preload 期间切到 cloud：失败不覆盖回 0.6B，成功不丢失 cache_root。"""
+    original_local = wi.stt
+    original_local.cache_root = "/tmp/local-1.7b"
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+    cloud_stt.cache_root = None
+
+    def load_then_switch():
+        wi.stt = cloud_stt
+        wi.config["engine"] = "cloud"
+
+    # 成功路径: cache_root 仍应取自最初的 local_stt
+    original_local.load.side_effect = load_then_switch
+    ok = wi.preload_model()
+    assert ok is True
+    assert wi.stt is cloud_stt
+    assert str(wi.download_manager.cache_root) == "/tmp/local-1.7b"
+
+    # 失败路径: _fallback_to_0_6b 不得把 CloudASRSTT 覆盖回 0.6B
+    def fail_then_switch():
+        wi.stt = cloud_stt
+        wi.config["engine"] = "cloud"
+        raise RuntimeError("network down")
+
+    original_local.load.side_effect = fail_then_switch
+    wi.stt = original_local
+    wi.config["engine"] = "qwen3"
+    with patch("daobidao.stt.qwen3.Qwen3ASRSTT") as mock_qwen:
+        ok = wi.preload_model()
+    assert ok is False
+    assert wi.stt is cloud_stt
+    mock_qwen.assert_not_called()

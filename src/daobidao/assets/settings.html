@@ -189,6 +189,44 @@
   .model-status.status-error { color: #d32f2f; }
   .model-status.status-downloaded { color: var(--success); }
   .model-status.status-downloading { color: var(--primary); }
+  .engine-switch {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: #f5f5f5;
+    flex-shrink: 0;
+  }
+  .engine-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 6px 14px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: 0.15s;
+  }
+  .engine-btn + .engine-btn { border-left: 1px solid var(--border); }
+  .engine-btn.active {
+    background: var(--primary);
+    color: white;
+    font-weight: 500;
+  }
+  .engine-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .card.card-active { border-color: var(--primary); }
+  .badge-active {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--primary);
+    background: #fff1eb;
+    border-radius: 10px;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .setting-row.inactive-row { opacity: 0.55; }
   .notice {
     font-size: 13px;
     color: var(--text-secondary);
@@ -272,6 +310,18 @@
     <div class="card-title" data-i18n="settings.basic">基本设置</div>
     <div class="setting-row">
       <div>
+        <div class="setting-label" data-i18n="settings.stt_engine">识别引擎</div>
+        <div class="setting-desc" data-i18n="settings.stt_engine_desc">一键切换本地离线模型或云端 ASR API</div>
+      </div>
+      <div class="engine-switch" id="stt_engine_switch">
+        <button type="button" class="engine-btn active" data-engine="qwen3"
+          data-i18n="settings.stt_engine_local">本地模型</button>
+        <button type="button" class="engine-btn" data-engine="cloud"
+          data-i18n="settings.stt_engine_cloud">云端 API</button>
+      </div>
+    </div>
+    <div class="setting-row" id="row_stt_variant">
+      <div>
         <div class="setting-label" data-i18n="settings.stt_variant">识别模型</div>
         <div class="setting-desc" data-i18n="settings.stt_variant_desc">Qwen3-ASR 模型规模</div>
       </div>
@@ -280,7 +330,7 @@
         <option value="1.7B" data-i18n="settings.stt_variant_1_7b">1.7B (更准)</option>
       </select>
     </div>
-    <div class="setting-row">
+    <div class="setting-row" id="row_streaming_mode">
       <div>
         <div class="setting-label" data-i18n="settings.streaming_mode">流式识别</div>
         <div class="setting-desc" data-i18n="settings.streaming_mode_desc">按住说话时边说边出字</div>
@@ -330,6 +380,54 @@
         <option value="en">English</option>
         <option value="fr">Français</option>
       </select>
+    </div>
+  </div>
+
+  <!-- 云端语音识别 API -->
+  <div class="card" id="cloud_stt_card">
+    <div class="card-title">
+      <span data-i18n="settings.cloud_stt">云端语音识别 API</span>
+      <span class="badge-active" id="cloud_active_badge" style="display:none;"
+        data-i18n="settings.cloud_active_badge">当前使用</span>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.cloud_base_url">Base URL</div>
+        <div class="setting-desc" data-i18n="settings.cloud_base_url_desc">兼容阿里云百炼 DashScope 或 OpenAI 语音转写接口</div>
+      </div>
+      <input type="text" id="cloud_base_url" class="text-input"
+        placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.cloud_api_key">API Key</div>
+        <div class="setting-desc" data-i18n="settings.cloud_api_key_desc">填入云端服务商提供的密钥</div>
+      </div>
+      <input type="password" id="cloud_api_key" class="text-input" autocomplete="off">
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.cloud_model">模型名称</div>
+        <div class="setting-desc" data-i18n="settings.cloud_model_desc">如 qwen3-asr-flash / whisper-large-v3-turbo</div>
+      </div>
+      <input type="text" id="cloud_model" class="text-input"
+        placeholder="qwen3-asr-flash">
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.cloud_timeout">超时时间（秒）</div>
+        <div class="setting-desc" data-i18n="settings.cloud_timeout_desc">单次识别请求的超时上限（1–120 秒）</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px;">
+        <input type="number" id="cloud_timeout_s" min="1" max="120" step="1"
+          style="width:84px; padding:6px 10px; border:1px solid var(--border);
+          border-radius:6px; font-size:13px;">
+        <button class="btn btn-secondary" id="cloud_test_btn"
+          onclick="testCloudSttConnection()" data-i18n="settings.cloud_test_btn">测试连接</button>
+      </div>
+    </div>
+    <div class="notice" data-i18n="settings.cloud_notice">
+      云端模式松手后上传识别（非流式），本机零 CPU/GPU 占用；复用下方语种策略与热词。
     </div>
   </div>
 
@@ -715,9 +813,19 @@ async function loadConfig() {
       sel.appendChild(opt);
     });
 
-    // STT variant
+    // STT engine & variant
+    var engine = config.engine === 'cloud' ? 'cloud' : 'qwen3';
     var variant = (config.qwen3 && config.qwen3.variant) || '0.6B';
     document.getElementById('stt_variant').value = variant;
+    var cloud = config.cloud || {};
+    document.getElementById('cloud_base_url').value =
+      cloud.base_url || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+    document.getElementById('cloud_api_key').value = cloud.api_key || '';
+    document.getElementById('cloud_model').value =
+      cloud.model || 'qwen3-asr-flash';
+    document.getElementById('cloud_timeout_s').value =
+      cloud.timeout_s !== undefined ? cloud.timeout_s : 15.0;
+    _applyEngineUI(engine);
     document.getElementById('qwen3_streaming_mode').checked =
       config.qwen3 ? config.qwen3.streaming_mode !== false : true;
     document.getElementById('qwen3_language_mode').value =
@@ -817,15 +925,24 @@ async function saveAutostart(enabled) {
 
 async function resetConfig() {
   if (!confirm(i18n('settings.confirm_reset'))) return;
+  var prevEngine = _currentEngine;
   try {
     var res = await fetch('/api/config/reset', {method: 'POST'});
+    if (res.status === 409) {
+      showToast(i18n('settings.stt_switching'), 2000);
+      pollSttSwitchStatus();
+      return;
+    }
     if (res.ok) {
       showToast(i18n('settings.reset_done'));
       // 恢复默认语言
       currentLang = 'zh';
       applyLocale(currentLang);
-      loadConfig();
+      await loadConfig();
       loadCasingDictStatus();
+      if (prevEngine === 'cloud') {
+        pollSttSwitchStatus(undefined, prevEngine);
+      }
     } else {
       showToast(i18n('settings.reset_failed'), 3000);
     }
@@ -942,11 +1059,60 @@ async function openLogDir() {
   }
 }
 
-// --- STT variant hot-switch ---
+// --- STT engine & variant hot-switch ---
 
-async function pollSttSwitchStatus() {
-  var sel = document.getElementById('stt_variant');
-  sel.disabled = true;
+var _currentEngine = 'qwen3';
+var _engineSwitching = false;
+
+function _applyEngineUI(engine) {
+  _currentEngine = engine === 'cloud' ? 'cloud' : 'qwen3';
+  var isCloud = _currentEngine === 'cloud';
+  document
+    .querySelectorAll('#stt_engine_switch .engine-btn')
+    .forEach(function(btn) {
+      btn.classList.toggle('active', btn.dataset.engine === _currentEngine);
+    });
+  var card = document.getElementById('cloud_stt_card');
+  if (card) card.classList.toggle('card-active', isCloud);
+  var badge = document.getElementById('cloud_active_badge');
+  if (badge) badge.style.display = isCloud ? '' : 'none';
+  var varRow = document.getElementById('row_stt_variant');
+  if (varRow) varRow.classList.toggle('inactive-row', isCloud);
+  var streamRow = document.getElementById('row_streaming_mode');
+  if (streamRow) streamRow.classList.toggle('inactive-row', isCloud);
+}
+
+function _setEngineControlsDisabled(disabled) {
+  document
+    .querySelectorAll('#stt_engine_switch .engine-btn')
+    .forEach(function(btn) { btn.disabled = disabled; });
+  document.getElementById('stt_variant').disabled = disabled;
+  [
+    'cloud_base_url',
+    'cloud_api_key',
+    'cloud_model',
+    'cloud_timeout_s',
+    'qwen3_language_mode',
+    'qwen3_hotwords'
+  ].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.disabled = disabled;
+  });
+}
+
+async function syncSttSwitchStatusOnLoad() {
+  try {
+    var res = await fetch('/api/stt/switch_status');
+    var data = await res.json();
+    if (data.switching) {
+      pollSttSwitchStatus();
+    }
+  } catch (_) {}
+}
+
+async function pollSttSwitchStatus(doneMessage, fallbackEngine) {
+  _engineSwitching = true;
+  _setEngineControlsDisabled(true);
   showToast(i18n('settings.stt_switching'), 2000);
   var poll = async function() {
     try {
@@ -956,21 +1122,128 @@ async function pollSttSwitchStatus() {
         setTimeout(poll, 500);
         return;
       }
-      sel.disabled = false;
+      _engineSwitching = false;
+      _setEngineControlsDisabled(false);
       if (data.error) {
         showToast(i18n('settings.stt_switch_failed') + ': ' + data.error, 5000);
+        if (fallbackEngine) {
+          _applyEngineUI(fallbackEngine);
+        }
+        await loadConfig();
       } else {
         showToast(
-          i18n('settings.stt_switch_done').replace('{variant}', sel.value),
+          doneMessage
+            || i18n('settings.stt_switch_done').replace(
+              '{variant}',
+              document.getElementById('stt_variant').value
+            ),
           2500
         );
+        if (_currentEngine === 'qwen3') {
+          refreshModelStatus();
+        }
       }
     } catch (_) {
-      sel.disabled = false;
+      _engineSwitching = false;
+      _setEngineControlsDisabled(false);
       showToast(i18n('settings.stt_switch_failed'), 3000);
     }
   };
   setTimeout(poll, 500);
+}
+
+async function switchEngine(targetEngine) {
+  if (_engineSwitching || targetEngine === _currentEngine) return;
+  var prevEngine = _currentEngine;
+  var payload;
+  var doneMsg;
+  if (targetEngine === 'cloud') {
+    var baseUrl = document.getElementById('cloud_base_url').value.trim();
+    var apiKey = document.getElementById('cloud_api_key').value.trim();
+    var model = document.getElementById('cloud_model').value.trim();
+    var rawTimeout = parseFloat(
+      document.getElementById('cloud_timeout_s').value
+    );
+    var timeoutVal = isNaN(rawTimeout)
+      ? 15.0
+      : Math.min(120, Math.max(1, rawTimeout));
+    if (!baseUrl || !model) {
+      showToast(i18n('settings.cloud_missing_config'), 3000);
+      return;
+    }
+    payload = {
+      engine: 'cloud',
+      'cloud.base_url': baseUrl,
+      'cloud.api_key': apiKey,
+      'cloud.model': model,
+      'cloud.timeout_s': timeoutVal
+    };
+    doneMsg = i18n('settings.stt_switch_done_cloud').replace('{model}', model);
+  } else {
+    payload = {engine: 'qwen3'};
+    doneMsg = i18n('settings.stt_switch_done').replace(
+      '{variant}',
+      document.getElementById('stt_variant').value
+    );
+  }
+  try {
+    var res = await fetch('/api/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 409) {
+      showToast(i18n('settings.stt_switching'), 2000);
+      pollSttSwitchStatus();
+      return;
+    }
+    if (!res.ok) {
+      showToast(i18n('settings.save_failed'), 3000);
+      return;
+    }
+    _applyEngineUI(targetEngine);
+    pollSttSwitchStatus(doneMsg, prevEngine);
+  } catch (e) {
+    showToast(i18n('settings.save_failed') + ': ' + e.message, 3000);
+  }
+}
+
+async function testCloudSttConnection() {
+  var btn = document.getElementById('cloud_test_btn');
+  var orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = i18n('settings.cloud_testing');
+  try {
+    var res = await fetch('/api/stt/cloud/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        base_url: document.getElementById('cloud_base_url').value.trim(),
+        api_key: document.getElementById('cloud_api_key').value.trim(),
+        model: document.getElementById('cloud_model').value.trim(),
+        timeout_s: parseFloat(
+          document.getElementById('cloud_timeout_s').value
+        ) || 15.0
+      })
+    });
+    var data = await res.json();
+    if (data.ok) {
+      showToast(
+        i18n('settings.cloud_test_ok').replace('{output}', data.message),
+        3500
+      );
+    } else {
+      showToast(
+        i18n('settings.cloud_test_failed') + ': ' + (data.message || ''),
+        4500
+      );
+    }
+  } catch (e) {
+    showToast(i18n('settings.cloud_test_failed') + ': ' + e.message, 4500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
 }
 
 function parseHotwordsText(raw) {
@@ -1114,9 +1387,33 @@ async function testLlmConnection() {
 
 // 绑定控件变化事件，自动保存
 function bindAutoSave() {
+  document
+    .querySelectorAll('#stt_engine_switch .engine-btn')
+    .forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        switchEngine(this.dataset.engine);
+      });
+    });
   document.getElementById('stt_variant').addEventListener('change', function() {
     saveSetting('qwen3.variant', this.value);
-    pollSttSwitchStatus();
+    if (_currentEngine === 'qwen3') {
+      pollSttSwitchStatus();
+    }
+  });
+  document.getElementById('cloud_base_url').addEventListener('change', function() {
+    saveSetting('cloud.base_url', this.value.trim());
+  });
+  document.getElementById('cloud_api_key').addEventListener('change', function() {
+    saveSetting('cloud.api_key', this.value.trim());
+  });
+  document.getElementById('cloud_model').addEventListener('change', function() {
+    saveSetting('cloud.model', this.value.trim());
+  });
+  document.getElementById('cloud_timeout_s').addEventListener('change', function() {
+    var val = parseFloat(this.value);
+    if (!isNaN(val) && val >= 1 && val <= 120) {
+      saveSetting('cloud.timeout_s', val);
+    }
   });
   document.getElementById('qwen3_streaming_mode').addEventListener('change', function() {
     saveSetting('qwen3.streaming_mode', this.checked);
@@ -1529,6 +1826,7 @@ loadConfig().then(function() {
   bindAutoSave();
   bindModelManagement();
   refreshModelStatus();
+  syncSttSwitchStatusOnLoad();
   loadCasingDictStatus();
   initMicCheck();
   checkUpdate();
