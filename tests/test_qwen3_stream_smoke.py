@@ -118,9 +118,10 @@ def _drain_worker(wi: WhisperInput, timeout: float = 30.0) -> None:
     params=["0.6B", "1.7B"],
     ids=["0.6B", "1.7B"],
 )
-def real_stt(request, stt_0_6b, stt_1_7b) -> Qwen3ASRSTT:
-    """共享 conftest 的 session-scoped 实例,模型只加载一次。"""
-    return {"0.6B": stt_0_6b, "1.7B": stt_1_7b}[request.param]
+def real_stt(request) -> Qwen3ASRSTT:
+    """共享 conftest 的 session-scoped 实例,按 variant 懒加载。"""
+    fixture_name = f"stt_{request.param.replace('.', '_').lower()}"
+    return request.getfixturevalue(fixture_name)
 
 
 def test_streaming_raw_tokens_per_chunk(real_stt: Qwen3ASRSTT, monkeypatch):

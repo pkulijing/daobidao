@@ -35,13 +35,13 @@ def test_audio_features_slide_when_exceeds_cap():
     # 这样滑窗只在 audio 端触发
     per_chunk_gen = [marker, 0]
     preset = [300] + per_chunk_gen * 200  # 200 chunks 余量
-    # 每 chunk 100 audio tokens,跑 8 chunk 累 800 > MAX_AUDIO_TOKENS=700
+    # 每 chunk 100 audio tokens; 6s 滚动编码窗每 3 个 2s chunk 冻结 1 块。
+    # 跑 24 个 chunk (= 48s = 8 块 × 100 = 800 > MAX_AUDIO_TOKENS=700, 末尾无尾窗)
     runner = FakeRunner(preset_tokens=preset, audio_tokens_per_chunk=100)
     tok = FakeTokenizer()
     state = init_stream_state(runner, tok)
 
-    # 跑 8 个 chunk:第 8 个 chunk 时累计 800 audio tokens > 700 → 必须滑窗
-    for _ in range(8):
+    for _ in range(24):
         stream_step(
             state,
             _chunk_audio(STREAMING_CHUNK_SAMPLES),
@@ -211,3 +211,89 @@ def test_long_session_does_not_overflow_kv():
     # 跑完没炸,验证结束
     # 顺手断言 audio 仍被压在 cap 内
     assert state.audio_features_pieces[0].shape[1] <= MAX_AUDIO_TOKENS
+
+
+def test_long_hotword_prefix_does_not_overflow_1200_kv_budget():
+    """带大量热词时 chat_prefix 增大,滑窗应动态缩紧 prefill 以避免 KV 溢出。"""
+    marker = 900
+    chars = list(range(170, 175))
+    preset = [300, marker, *chars, 0]  # chunk 1 引入 marker
+    for _ in range(90):
+        preset += [*chars, 0]
+
+    runner = FakeRunner(
+        preset_tokens=preset,
+        audio_tokens_per_chunk=100,
+        max_total_len=1200,
+    )
+    tok = FakeTokenizer()
+    state = init_stream_state(runner, tok)
+    # 模拟真实 50 词热词前缀导致 chat_prefix_ids 约 180 tokens
+    state.chat_prefix_ids = [1] * 180
+    state.chat_suffix_ids = [2] * 5
+
+    for _ in range(90):
+        stream_step(
+            state,
+            _chunk_audio(STREAMING_CHUNK_SAMPLES),
+            is_last=False,
+            runner=runner,
+            tokenizer=tok,
+        )
+
+
+def test_hotword_echo_rollback_prevents_resurrection():
+    """非末段命中 hotword echo 时必须同步回滚 committed_tokens,避免下段复活。"""
+    hw_str = "Kubernetes, TypeScript, PyTorch"
+
+    class EchoTok(FakeTokenizer):
+        def __init__(self):
+            super().__init__()
+            self.asr_text_id = 900
+            self.none_id = None
+
+        def decode(self, ids, skip_special_tokens=True):
+            mapping = {
+                900: "<asr_text>",
+                10: hw_str,
+                11: "，",
+                12: "。",
+                13: "！",
+                20: "你好",
+            }
+            return "".join(mapping.get(i, "") for i in ids)
+
+    # Chunk 1: prefill consumes 300, then emits marker + echoed hotwords + 3 trailing punct tokens
+    # Chunk 2: echo rolled back marker 900, so chunk 2 emits marker 900 + "你好"
+    preset = [300, 900, 10, 11, 12, 13, 0, 900, 20, 0]
+    runner = FakeRunner(
+        preset_tokens=preset,
+        audio_tokens_per_chunk=20,
+        max_total_len=1200,
+    )
+    tok = EchoTok()
+    state = init_stream_state(
+        runner,
+        tok,
+        hotwords=("Kubernetes", "TypeScript", "PyTorch"),
+    )
+    evt1 = stream_step(
+        state,
+        _chunk_audio(STREAMING_CHUNK_SAMPLES),
+        is_last=False,
+        runner=runner,
+        tokenizer=tok,
+    )
+    assert evt1.committed_delta == ""
+    assert 10 not in state.committed_tokens
+    assert state.committed_text == ""
+
+    evt2 = stream_step(
+        state,
+        _chunk_audio(STREAMING_CHUNK_SAMPLES),
+        is_last=True,
+        runner=runner,
+        tokenizer=tok,
+    )
+    assert "Kubernetes" not in evt2.committed_delta
+    assert "你好" in evt2.committed_delta

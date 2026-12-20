@@ -31,9 +31,10 @@ _SKIP_E2E_REASON = (
     params=["0.6B", "1.7B"],
     ids=["0.6B", "1.7B"],
 )
-def stt(request, stt_0_6b, stt_1_7b) -> Qwen3ASRSTT:
-    """Hand back the loaded STT for the requested variant."""
-    return {"0.6B": stt_0_6b, "1.7B": stt_1_7b}[request.param]
+def stt(request) -> Qwen3ASRSTT:
+    """Hand back the loaded STT for the requested variant lazily."""
+    fixture_name = f"stt_{request.param.replace('.', '_').lower()}"
+    return request.getfixturevalue(fixture_name)
 
 
 # --------------------------------------------------------------------------

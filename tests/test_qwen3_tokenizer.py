@@ -151,3 +151,36 @@ def test_id_to_token_lookup(tokenizer: Qwen3Tokenizer) -> None:
 def test_empty_string_encode(tokenizer: Qwen3Tokenizer) -> None:
     assert tokenizer.encode("") == []
     assert tokenizer.decode([]) == ""
+
+
+def test_compile_called_when_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tokenizers >= 1.0 returns an uncompiled Tokenizer exposing .compile."""
+    import json
+
+    from daobidao.stt.qwen3 import _tokenizer as tok_mod
+
+    (tmp_path / "vocab.json").write_text(json.dumps({"a": 0}), encoding="utf-8")
+    (tmp_path / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"added_tokens_decoder": {}}), encoding="utf-8"
+    )
+
+    compiled_calls: list[bool] = []
+
+    class FakeCompiled:
+        def token_to_id(self, token: str) -> int | None:
+            return None
+
+    class FakeUncompiled:
+        def compile(self) -> FakeCompiled:
+            compiled_calls.append(True)
+            return FakeCompiled()
+
+    monkeypatch.setattr(
+        tok_mod.Tokenizer, "from_str", lambda _s: FakeUncompiled()
+    )
+    wrapper = Qwen3Tokenizer(tmp_path)
+    assert compiled_calls == [True]
+    assert isinstance(wrapper._tokenizer, FakeCompiled)

@@ -35,13 +35,10 @@ from daobidao.stt.qwen3._onnx_runner import Qwen3ONNXRunner
     params=["0.6B", "1.7B"],
     ids=["0.6B", "1.7B"],
 )
-def runner(request, stt_0_6b, stt_1_7b) -> Qwen3ONNXRunner:
-    """Yield the runner held by ``Qwen3ASRSTT`` for the given variant.
-
-    Sharing the session-scoped runner avoids loading each ONNX bundle
-    (~1-2s × 3 sessions × 2 variants) per test module.
-    """
-    return {"0.6B": stt_0_6b, "1.7B": stt_1_7b}[request.param]._runner
+def runner(request) -> Qwen3ONNXRunner:
+    """Yield the runner held by ``Qwen3ASRSTT`` for the given variant lazily."""
+    fixture_name = f"stt_{request.param.replace('.', '_').lower()}"
+    return request.getfixturevalue(fixture_name)._runner
 
 
 # --------------------------------------------------------------------------

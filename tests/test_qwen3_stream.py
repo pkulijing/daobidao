@@ -273,10 +273,14 @@ def test_stream_step_rollback_splits_committed_and_pending():
     """
     # idx: 0(init prefill), 1(chunk1 prefill), 2..13(gen), 14(EOS)
     #      ↑ call_0 unused     ↑ gen starts        ↑ EOS at gen iter 13
-    # 模拟模型生成 [<asr_text>, A..K] 共 12 tokens,marker 在位置 0
+    # 模拟模型生成 [<asr_text>, '一','二','三','四','五','六','七','八','九','十','百'] 共 12 tokens
+    # 使用非字母 token (逗号间隔或中文字符), 避免触发英文单词边界 holdback
     marker = 900
-    preset = [300, marker, *range(165, 176), 0]
-    runner = FakeRunner(preset_tokens=preset, audio_tokens_per_chunk=5)
+    cjk_toks = [ord(c) + 100 for c in "甲乙丙丁戊己庚辛壬癸子"]
+    preset = [300, marker, *cjk_toks, 0]
+    runner = FakeRunner(
+        preset_tokens=preset, audio_tokens_per_chunk=5, vocab_size=40000
+    )
     tok = FakeTokenizer()
     state = init_stream_state(runner, tok)
 
@@ -288,24 +292,13 @@ def test_stream_step_rollback_splits_committed_and_pending():
         tokenizer=tok,
     )
 
-    # 12 个生成 token = [marker, 165..175]
+    # 12 个生成 token = [marker, cjk_toks[0..10]]
     # first_marker 分支:marker 位置 0,post_marker 11 个,tail=min(11,3)=3
-    # commit_up_to = 12 - 3 = 9:commit [marker, 165..172] = marker + ABCDEFGH
-    # pending 后 3 = [173, 174, 175] = IJK
-    assert state.committed_tokens == [
-        900,
-        165,
-        166,
-        167,
-        168,
-        169,
-        170,
-        171,
-        172,
-    ]
-    assert state.pending_tokens == [173, 174, 175]
-    # parse_asr_output 会 rfind marker 取之后部分:"ABCDEFGH"
-    assert evt.committed_delta == "ABCDEFGH"
+    # commit_up_to = 12 - 3 = 9:commit [marker, cjk_toks[0..7]] = marker + 甲乙丙丁戊己庚辛
+    # pending 后 3 = cjk_toks[8..10] = 壬癸子
+    assert state.committed_tokens == [900, *cjk_toks[:8]]
+    assert state.pending_tokens == cjk_toks[8:]
+    assert evt.committed_delta == "甲乙丙丁戊己庚辛"
     assert evt.is_final is False
 
 
@@ -320,17 +313,19 @@ def test_stream_step_rollback_regenerates_pending_each_chunk():
     #   first_marker: commit 9 tokens ([marker, 165..172]), pending 3 ([173,174,175])
     # chunk 2 (is_last=True): 3 gen tokens [185, 186, 187] then EOS → 全部 commit
     marker = 900
+    cjk_toks = [ord(c) + 100 for c in "甲乙丙丁戊己庚辛壬癸子"]
+    tail_toks = [ord(c) + 100 for c in "丑寅卯"]
     preset = [
         300,  # init prefill (unused)
         marker,
-        *range(165, 176),
+        *cjk_toks,
         0,  # chunk 1: marker + 11 content + EOS
-        185,
-        186,
-        187,
+        *tail_toks,
         0,  # chunk 2: 3 gen + EOS
     ]
-    runner = FakeRunner(preset_tokens=preset, audio_tokens_per_chunk=5)
+    runner = FakeRunner(
+        preset_tokens=preset, audio_tokens_per_chunk=5, vocab_size=40000
+    )
     tok = FakeTokenizer()
     state = init_stream_state(runner, tok)
 
@@ -349,27 +344,10 @@ def test_stream_step_rollback_regenerates_pending_each_chunk():
         tokenizer=tok,
     )
 
-    # chunk 2 是 is_last,所以 new_gen 全部进 committed
-    # final committed = [marker, 165..172] (from chunk 1) + [185, 186, 187] (chunk 2)
-    assert state.committed_tokens == [
-        900,
-        165,
-        166,
-        167,
-        168,
-        169,
-        170,
-        171,
-        172,
-        185,
-        186,
-        187,
-    ]
+    assert state.committed_tokens == [900, *cjk_toks[:8], *tail_toks]
     assert state.pending_tokens == []
     assert evt2.is_final is True
-    # parse_asr_output 取 marker 后全部:"ABCDEFGHUVW"
-    # delta = 增量 "ABCDEFGH" → "ABCDEFGHUVW" = "UVW"
-    assert evt2.committed_delta == "UVW"
+    assert evt2.committed_delta == "丑寅卯"
 
 
 def test_stream_step_prefill_includes_audio_pads_and_committed():
@@ -417,8 +395,9 @@ def test_stream_step_prefill_includes_audio_pads_and_committed():
     # 实际要算清:init 1次 + chunk1 prefill 1次 + chunk1 gen 1次(生成 110 后再喂它得到 EOS 逻辑)
     # = 3 次。chunk 2 prefill 是第 4 次 decoder_step,idx=3。
     chunk2_prefill_seq = runner.decoder_calls[3]["seq"]
-    # n_af = 2 * 5 = 10, chat_suffix_ids 长度,committed=0
-    expected_min = 10  # 至少 10 个 audio_pad
+    # 6s 滚动编码窗:4s 音频仍在尾部窗口内(1 次 encode_audio -> 5 audio_pads)
+    # 加上 chat_suffix 长度;committed=0
+    expected_min = 5
     assert chunk2_prefill_seq >= expected_min
 
 
@@ -510,9 +489,16 @@ def test_stream_step_caps_at_max_new_tokens_per_chunk():
     # 让 preset 吐出大量非 EOS token(比 MAX_NEW_TOKENS_PER_CHUNK 多很多),
     # 不含 EOS → 跑到 MAX_NEW_TOKENS_PER_CHUNK 会停
     marker = 900
-    # marker + 31 个相同内容 token (总共 32 = MAX_NEW_TOKENS_PER_CHUNK) 然后 EOS
-    preset = [300, marker, *([165] * (MAX_NEW_TOKENS_PER_CHUNK - 1)), 0]
-    runner = FakeRunner(preset_tokens=preset, audio_tokens_per_chunk=5)
+    # Non-repeating distinct CJK tokens so repetition guard doesn't trip first
+    distinct = [
+        ord(c) + 100
+        for c in "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
+        "天地玄黄宇宙洪荒日月"
+    ][: MAX_NEW_TOKENS_PER_CHUNK - 1]
+    preset = [300, marker, *distinct, 0]
+    runner = FakeRunner(
+        preset_tokens=preset, audio_tokens_per_chunk=5, vocab_size=45000
+    )
     tok = FakeTokenizer()
     state = init_stream_state(runner, tok)
 
@@ -617,7 +603,9 @@ def test_stream_step_encoder_incremental_per_chunk():
 def test_stream_step_converts_non_float32_audio():
     """传 float64 / int16 audio 应被自动转 float32。"""
     preset = [300, 165, 0]
-    runner = FakeRunner(preset_tokens=preset, audio_tokens_per_chunk=5)
+    runner = FakeRunner(
+        preset_tokens=preset, audio_tokens_per_chunk=5, vocab_size=16000
+    )
     tok = FakeTokenizer()
     state = init_stream_state(runner, tok)
 
@@ -655,6 +643,110 @@ def test_stream_module_api_surface():
     assert callable(stream_mod.stream_step)
     # Constants
     assert stream_mod.ROLLBACK_TOKENS == 3
+    assert stream_mod.ENCODER_WINDOW_SEC == 6.0
     assert stream_mod.MAX_NEW_TOKENS_PER_CHUNK == 32
     # 把 overflow 异常重新 export 也行(但主 canonical 在 stt.base)
     assert StreamingKVOverflowError is stream_mod.StreamingKVOverflowError
+
+
+def test_stream_window_freezes_and_handles_empty_tail():
+    """累积满 6s 时应冻结进 frozen_af_pieces;末尾无残余音频仍正常 flush。"""
+    marker = 900
+    preset = [300, marker, 165, 166, 167, 168, 169, 170, 0, 171, 0]
+    runner = FakeRunner(
+        preset_tokens=preset, audio_tokens_per_chunk=5, vocab_size=16000
+    )
+    tok = FakeTokenizer()
+    state = init_stream_state(runner, tok)
+
+    # 一次喂满 6s (3 * 2s)
+    stream_step(
+        state,
+        _chunk_audio(int(stream_mod.ENCODER_WINDOW_SAMPLES)),
+        is_last=False,
+        runner=runner,
+        tokenizer=tok,
+    )
+    assert len(state.frozen_af_pieces) == 1
+    assert state.window_audio.size == 0
+
+    evt = stream_step(
+        state,
+        np.zeros(0, dtype=np.float32),
+        is_last=True,
+        runner=runner,
+        tokenizer=tok,
+    )
+    assert evt.is_final is True
+
+
+def test_stream_two_stage_gate_rejects_none_and_rewinds_speech():
+    """验证流式两阶段门控: language None 直接返回空,有语音时 rewind 喂 <asr_text>。"""
+
+    class RealLikeTok(FakeTokenizer):
+        pad_id = 151643
+
+        def encode(self, text: str) -> list[int]:
+            if text == " None":
+                return [2240]
+            return super().encode(text)
+
+    tok = RealLikeTok()
+    # Chunk 1: prefill -> 11528 ('language') -> 2240 (' None') => rejected
+    # Chunk 2: prefill -> 11528 -> 8453 (' Chinese') => speech!
+    #          anchor <asr_text> -> 'A','B','C','D','E','F','G','H' -> EOS
+    preset = [
+        300,
+        11528,
+        2240,  # chunk 1 non-speech
+        11528,
+        8453,  # chunk 2 probe detects speech
+        165,
+        166,
+        167,
+        168,
+        169,
+        170,
+        171,
+        172,
+        0,  # after <asr_text>
+    ]
+    runner = FakeRunner(
+        preset_tokens=preset, audio_tokens_per_chunk=5, vocab_size=16000
+    )
+    state = init_stream_state(runner, tok, language_mode="mixed")
+    # Fix preset alignment: chunk 1 consumes prefill(1)+t0(1)=2 logits?
+    # Actually prefill gives t0=11528, stepping t0 gives t1=2240!
+    # Wait: chunk 2 prefill gives t0=11528, step t0 gives t1=8453,
+    # step <asr_text> gives 165, etc. So preset matches exact call count!
+    evt1 = stream_step(
+        state,
+        _chunk_audio(STREAMING_CHUNK_SAMPLES),
+        is_last=False,
+        runner=runner,
+        tokenizer=tok,
+    )
+    assert evt1.committed_delta == ""
+    assert state.speech_started is False
+
+    evt2 = stream_step(
+        state,
+        _chunk_audio(STREAMING_CHUNK_SAMPLES),
+        is_last=True,
+        runner=runner,
+        tokenizer=tok,
+    )
+    assert state.speech_started is True
+    assert evt2.committed_delta == "ABCDEFGH"
+
+
+def test_stream_boundary_holdback_preserves_words_and_numerals():
+    """smart holdback 不应把未完结的英文词或 '百分之' 切在 committed 边界。"""
+    # Directly test _should_hold_boundary helper
+    assert stream_mod._should_hold_boundary("Front", "ier", ()) is True
+    assert stream_mod._should_hold_boundary("Front ", "left", ()) is False
+    assert stream_mod._should_hold_boundary("百分之", "五十", ()) is True
+    assert (
+        stream_mod._should_hold_boundary("部署苦不", "乐他死", ("苦不乐他死",))
+        is True
+    )

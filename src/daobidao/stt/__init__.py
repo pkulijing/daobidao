@@ -18,7 +18,11 @@ def create_stt(engine: str, config: dict) -> BaseSTT:
         from daobidao.stt.qwen3 import Qwen3ASRSTT
 
         variant = config.get("variant", "0.6B")
-        return Qwen3ASRSTT(variant=variant)
+        kwargs: dict = {}
+        for opt in ("language_mode", "hotwords", "device"):
+            if opt in config:
+                kwargs[opt] = config[opt]
+        return Qwen3ASRSTT(variant=variant, **kwargs)
     from daobidao.i18n import t
 
     raise ValueError(t("stt.unknown_engine", engine=engine))

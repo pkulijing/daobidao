@@ -32,6 +32,34 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 
+from daobidao.logger import get_logger
+
+logger = get_logger(__name__)
+
+VALID_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "coreml")
+
+
+def resolve_providers(
+    device: str = "auto", *, variant: str = "0.6B"
+) -> list[str]:
+    """Resolve ONNX Runtime execution providers for ``device`` / ``variant``."""
+    available = set(ort.get_available_providers())
+    norm = (device or "auto").strip().lower()
+    if norm == "cpu":
+        return ["CPUExecutionProvider"]
+    if norm == "cuda":
+        if "CUDAExecutionProvider" in available:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+    if norm == "coreml":
+        if "CoreMLExecutionProvider" in available:
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+    # "auto": enable CUDA for 1.7B when available; 0.6B stays CPU-default.
+    if variant == "1.7B" and "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
 
 class Qwen3ONNXRunner:
     """Load conv / encoder / decoder ONNX and expose a minimal inference API."""
@@ -51,24 +79,25 @@ class Qwen3ONNXRunner:
         model_dir = Path(model_dir)
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        providers = providers or ["CPUExecutionProvider"]
+        requested = providers or ["CPUExecutionProvider"]
 
-        self.conv = ort.InferenceSession(
-            str(model_dir / "conv_frontend.onnx"),
-            sess_options=so,
-            providers=providers,
-        )
-        self.encoder = ort.InferenceSession(
-            str(model_dir / "encoder.int8.onnx"),
-            sess_options=so,
-            providers=providers,
-        )
-        self.decoder = ort.InferenceSession(
-            str(model_dir / "decoder.int8.onnx"),
-            sess_options=so,
-            providers=providers,
-        )
+        try:
+            self.conv, self.encoder, self.decoder = self._create_sessions(
+                model_dir, so, requested
+            )
+        except Exception as exc:
+            if requested == ["CPUExecutionProvider"]:
+                raise
+            logger.warning(
+                "ort_provider_fallback_cpu",
+                requested=requested,
+                error=repr(exc),
+            )
+            self.conv, self.encoder, self.decoder = self._create_sessions(
+                model_dir, so, ["CPUExecutionProvider"]
+            )
 
+        self.active_providers: list[str] = list(self.decoder.get_providers())
         self.max_total_len = max_total_len
         (
             self.num_layers,
@@ -82,6 +111,29 @@ class Qwen3ONNXRunner:
         for i in range(self.num_layers):
             self._decoder_output_names.append(f"key_delta_{i}")
             self._decoder_output_names.append(f"value_delta_{i}")
+
+    @staticmethod
+    def _create_sessions(
+        model_dir: Path, so: ort.SessionOptions, providers: list[str]
+    ) -> tuple[
+        ort.InferenceSession, ort.InferenceSession, ort.InferenceSession
+    ]:
+        conv = ort.InferenceSession(
+            str(model_dir / "conv_frontend.onnx"),
+            sess_options=so,
+            providers=providers,
+        )
+        encoder = ort.InferenceSession(
+            str(model_dir / "encoder.int8.onnx"),
+            sess_options=so,
+            providers=providers,
+        )
+        decoder = ort.InferenceSession(
+            str(model_dir / "decoder.int8.onnx"),
+            sess_options=so,
+            providers=providers,
+        )
+        return conv, encoder, decoder
 
     # ------------------------------------------------------------------
     # Introspection

@@ -2,16 +2,9 @@
 
 Qwen3-ASR's ``tokenizer/`` directory ships ``vocab.json`` + ``merges.txt`` +
 ``tokenizer_config.json`` but NO ``tokenizer.json`` (fast-tokenizer snapshot).
-We rebuild a byte-level BPE tokenizer at load time from those files and
-register the 62 added tokens (``<|im_start|>``, ``<|audio_pad|>``,
-``<asr_text>``, the 27 ``<blankN>`` tokens, etc.) so that the chat-style
-prompt encodes to the exact token IDs the decoder was trained on.
-
-Byte-level BPE implementation choice:
-    - ``BPE.from_file(vocab, merges)`` for the merge table
-    - ``pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)`` —
-      matches ``Qwen2Tokenizer``'s GPT-2 style regex split
-    - ``decoders.ByteLevel()`` for the inverse mapping
+We assemble a standard ``tokenizer.json`` v1.0 payload in memory and load it
+via ``Tokenizer.from_str(...)`` (calling ``.compile()`` on ``tokenizers>=1.0``)
+so the wrapper works identically across both ``tokenizers 0.2x`` and ``1.0+``.
 """
 
 from __future__ import annotations
@@ -19,8 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tokenizers import AddedToken, Tokenizer, decoders, pre_tokenizers
-from tokenizers.models import BPE
+from tokenizers import Tokenizer
 
 
 class Qwen3Tokenizer:
@@ -35,22 +27,18 @@ class Qwen3Tokenizer:
             if not path.exists():
                 raise FileNotFoundError(f"Tokenizer file missing: {path}")
 
-        tok = Tokenizer(BPE.from_file(vocab=str(vocab), merges=str(merges)))
-        tok.pre_tokenizer = pre_tokenizers.ByteLevel(
-            add_prefix_space=False, use_regex=True
-        )
-        tok.decoder = decoders.ByteLevel()
-
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        added_tokens = _build_added_tokens(
-            config.get("added_tokens_decoder", {})
-        )
-        tok.add_tokens(added_tokens)
+        decoder_map = config.get("added_tokens_decoder", {})
+        payload = _build_tokenizer_json(vocab, merges, decoder_map)
+        tok = Tokenizer.from_str(json.dumps(payload))
+        # tokenizers >= 1.0 separates mutable Tokenizer from CompiledTokenizer.
+        if hasattr(tok, "compile"):
+            tok = tok.compile()
 
         self._tokenizer = tok
         self._added_token_ids: set[int] = set()
         self._special_token_ids: set[int] = set()
-        for tid_str, info in config.get("added_tokens_decoder", {}).items():
+        for tid_str, info in decoder_map.items():
             tid = int(tid_str)
             self._added_token_ids.add(tid)
             if info.get("special", False):
@@ -108,31 +96,64 @@ class Qwen3Tokenizer:
         return set(self._special_token_ids)
 
 
-def _build_added_tokens(
+def _build_tokenizer_json(
+    vocab_path: Path,
+    merges_path: Path,
     decoder_map: dict[str, dict],
-) -> list[AddedToken]:
-    """Convert ``added_tokens_decoder`` JSON → list[AddedToken] sorted by id.
-
-    Sorting by id keeps the relative token order stable — the ``tokenizers``
-    library assigns IDs in insertion order, but since we pass the exact
-    vocab + merges the IDs are already locked; we still sort for determinism
-    in case of future vocab changes.
-    """
-    out: list[AddedToken] = []
-    for _tid_str, info in sorted(
-        decoder_map.items(), key=lambda item: int(item[0])
-    ):
-        out.append(
-            AddedToken(
-                info["content"],
-                lstrip=info.get("lstrip", False),
-                rstrip=info.get("rstrip", False),
-                normalized=info.get("normalized", False),
-                single_word=info.get("single_word", False),
-                special=info.get("special", False),
-            )
+) -> dict:
+    """Assemble a standard HF ``tokenizer.json`` v1.0 dict."""
+    vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
+    merges = [
+        line
+        for line in merges_path.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#version")
+    ]
+    added_tokens = [
+        {
+            "id": int(tid_str),
+            "content": info["content"],
+            "single_word": info.get("single_word", False),
+            "lstrip": info.get("lstrip", False),
+            "rstrip": info.get("rstrip", False),
+            "normalized": info.get("normalized", False),
+            "special": info.get("special", False),
+        }
+        for tid_str, info in sorted(
+            decoder_map.items(), key=lambda item: int(item[0])
         )
-    return out
+    ]
+    return {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added_tokens,
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": True,
+            "use_regex": True,
+        },
+        "post_processor": None,
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": True,
+            "trim_offsets": True,
+            "use_regex": True,
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": False,
+            "vocab": vocab,
+            "merges": merges,
+        },
+    }
 
 
 def build_qwen3_tokenizer(tokenizer_dir: Path) -> Qwen3Tokenizer:

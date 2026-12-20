@@ -107,20 +107,11 @@ def pad_or_trim(audio: np.ndarray, length: int = N_SAMPLES) -> np.ndarray:
     return audio
 
 
-def log_mel_spectrogram(audio: np.ndarray) -> np.ndarray:
-    """Compute log-mel spectrogram matching ``WhisperFeatureExtractor``.
+def compute_raw_log_mel(audio: np.ndarray) -> np.ndarray:
+    """Compute unnormalized ``log10(max(mel, 1e-10))`` spectrogram.
 
-    Parameters
-    ----------
-    audio:
-        float32 1D array at 16 kHz, nominally in [-1, 1]. Must be at least
-        ``N_FFT // 2`` samples long for the reflect-padded STFT to be defined;
-        typical input is pre-padded to 30s via :func:`pad_or_trim`.
-
-    Returns
-    -------
-    np.ndarray
-        ``(N_MELS, n_frames)`` float32. For 30s input, ``n_frames == 3000``.
+    Returns shape ``(N_MELS, n_frames)`` float32. Split out so streaming
+    windowed encoding can maintain a running global max across windows.
     """
     if audio.ndim != 1:
         raise ValueError(
@@ -150,7 +141,124 @@ def log_mel_spectrogram(audio: np.ndarray) -> np.ndarray:
     mel = mel[:-1, :]  # drop final frame (matches whisper)
 
     log_spec = np.log10(np.maximum(mel, 1e-10))
-    log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
-    log_spec = (log_spec + 4.0) / 4.0
-
     return log_spec.T.astype(np.float32)
+
+
+def normalize_log_mel(
+    raw_log_mel: np.ndarray, *, max_val: float | None = None
+) -> np.ndarray:
+    """Clamp dynamic range to ``max_val - 8.0`` and scale to Whisper range."""
+    peak = float(raw_log_mel.max()) if max_val is None else max_val
+    log_spec = np.maximum(raw_log_mel, peak - 8.0)
+    log_spec = (log_spec + 4.0) / 4.0
+    return log_spec.astype(np.float32)
+
+
+def log_mel_spectrogram(
+    audio: np.ndarray, *, max_val: float | None = None
+) -> np.ndarray:
+    """Compute log-mel spectrogram matching ``WhisperFeatureExtractor``.
+
+    Parameters
+    ----------
+    audio:
+        float32 1D array at 16 kHz, nominally in [-1, 1]. Must be at least
+        ``N_FFT // 2`` samples long for the reflect-padded STFT to be defined;
+        typical input is pre-padded to 30s via :func:`pad_or_trim`.
+    max_val:
+        Optional global log10 peak used for dynamic-range clamping. When
+        ``None`` (default), uses this clip's own maximum (bit-identical to
+        ``transformers.WhisperFeatureExtractor``).
+
+    Returns
+    -------
+    np.ndarray
+        ``(N_MELS, n_frames)`` float32. For 30s input, ``n_frames == 3000``.
+    """
+    raw = compute_raw_log_mel(audio)
+    return normalize_log_mel(raw, max_val=max_val)
+
+
+def trim_silence(
+    audio: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    *,
+    threshold_rms: float = 0.003,
+    margin_sec: float = 0.2,
+) -> np.ndarray:
+    """Trim leading and trailing dead silence while keeping short margins.
+
+    Returns an empty float32 array if the entire clip is digital/near-zero
+    silence (``peak < 0.002`` and ``rms < 0.0005``). Short non-silent clips
+    whose frames fall just under ``threshold_rms`` are kept intact.
+    """
+    if audio.size == 0:
+        return audio.astype(np.float32, copy=False)
+    if audio.dtype != np.float32:
+        audio = audio.astype(np.float32)
+
+    peak = float(np.max(np.abs(audio)))
+    rms = float(np.sqrt(np.mean(audio * audio)))
+    if peak < 0.002 and rms < 0.0005:
+        return np.zeros(0, dtype=np.float32)
+
+    frame_len = max(1, int(sample_rate * 0.02))  # 20ms frames
+    n_frames = audio.size // frame_len
+    if n_frames == 0:
+        return audio
+
+    framed = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(framed * framed, axis=1))
+    active = np.flatnonzero(frame_rms >= threshold_rms)
+    if active.size == 0:
+        return audio
+
+    margin = int(sample_rate * margin_sec)
+    start = max(0, int(active[0]) * frame_len - margin)
+    end = min(audio.size, int(active[-1] + 1) * frame_len + margin)
+    return audio[start:end]
+
+
+def split_long_audio(
+    audio: np.ndarray,
+    *,
+    max_sec: float = 25.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> list[np.ndarray]:
+    """Split audio longer than ``max_sec`` at low-energy boundaries.
+
+    Searches the final 5 seconds before ``max_sec`` for the quietest 100ms
+    frame so utterances are not truncated or cut mid-word.
+    """
+    if audio.size == 0:
+        return []
+    max_samples = int(max_sec * sample_rate)
+    if audio.size <= max_samples:
+        return [audio]
+
+    search_back = int(5.0 * sample_rate)
+    win = max(1, int(0.1 * sample_rate))  # 100ms
+    segments: list[np.ndarray] = []
+    pos = 0
+    total = audio.size
+
+    while pos < total:
+        remaining = total - pos
+        if remaining <= max_samples:
+            segments.append(audio[pos:])
+            break
+        hi = pos + max_samples
+        lo = max(pos + win, hi - search_back)
+        region = audio[lo:hi]
+        n_wins = region.size // win
+        if n_wins <= 0:
+            split_at = hi
+        else:
+            blocks = region[: n_wins * win].reshape(n_wins, win)
+            energies = np.mean(blocks * blocks, axis=1)
+            best = int(np.argmin(energies))
+            split_at = lo + best * win + win // 2
+        segments.append(audio[pos:split_at])
+        pos = split_at
+
+    return segments

@@ -15,8 +15,7 @@ Final prompt shape:
 
 The assistant role is left open (``add_generation_prompt=true``) so the
 model can emit ``<asr_text>{transcript}<|im_end|>``. The optional
-``system_prompt`` slot is reserved for round 28 (hotword biasing); round 26
-always passes an empty string.
+``system_prompt`` slot holds comma-separated hotwords / context terms.
 """
 
 from __future__ import annotations
@@ -26,6 +25,54 @@ AUDIO_END = "<|audio_end|>"
 AUDIO_PAD = "<|audio_pad|>"
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
+
+VALID_LANGUAGE_MODES: tuple[str, ...] = ("mixed", "auto", "zh", "en")
+LANGUAGE_MODE_PREFIX: dict[str, str] = {
+    "zh": "language Chinese<asr_text>",
+    "en": "language English<asr_text>",
+}
+
+
+def format_hotwords_prompt(
+    hotwords: list[str] | tuple[str, ...] | str | None,
+    *,
+    max_items: int = 50,
+    max_chars: int = 400,
+) -> str:
+    """Format hotwords into Qwen3-ASR's plain comma-separated context string.
+
+    Uses bare terms only (no natural-language instructions, which empirically
+    degrade code-switching recall on Qwen3-ASR int8).
+    """
+    if not hotwords:
+        return ""
+    if isinstance(hotwords, str):
+        raw_items = hotwords.replace("\n", ",").replace("，", ",").split(",")
+    else:
+        raw_items = []
+        for item in hotwords:
+            raw_items.extend(
+                str(item).replace("\n", ",").replace("，", ",").split(",")
+            )
+
+    seen: set[str] = set()
+    kept: list[str] = []
+    cur_len = 0
+    for item in raw_items:
+        term = item.strip()
+        if not term:
+            continue
+        key = term.lower()
+        if key in seen:
+            continue
+        added_len = len(term) + (2 if kept else 0)
+        if len(kept) >= max_items or cur_len + added_len > max_chars:
+            break
+        seen.add(key)
+        kept.append(term)
+        cur_len += added_len
+
+    return ", ".join(kept)
 
 
 def build_prompt(
@@ -41,7 +88,7 @@ def build_prompt(
         audio-token output length ``A`` (``audio_features.shape[1]``).
     system_prompt:
         Free-form system message. Default empty string reproduces the
-        plain ASR template. Reserved for round 28's hotword biasing.
+        plain ASR template. Hotword context terms go here.
     """
     if audio_token_count < 1:
         raise ValueError(

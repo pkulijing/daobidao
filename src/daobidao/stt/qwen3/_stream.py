@@ -1,23 +1,24 @@
-"""Qwen3-ASR 流式识别状态机 —— 策略 E (prefix-cached re-prefill)。
+"""Qwen3-ASR 流式识别状态机 —— 策略 E + 6s 滑动编码窗 + 长音频滑窗 + 混合语种中性锚定。
 
-Spike (docs/28-Qwen3-ASR流式识别/) 验证过:
-  - 策略 A(预分配零 buffer + 一次 prompt prefill)在 zh.wav 上直接输出空字符串
-    (staleness 灾难,比 Plan agent 预测的 10-40% 退化严重得多)
-  - 策略 E(chat prefix KV 永久缓存,audio_pad + 后缀 + committed 每 chunk 重
-    prefill)流式结果 = 离线 baseline,字级 edit distance = 0
-
-本模块实现策略 E,对外只暴露:
-  - ``Qwen3StreamState`` —— 引擎私有状态 (opaque dataclass)
-  - ``init_stream_state(runner, tokenizer) -> Qwen3StreamState``
-  - ``stream_step(state, audio_chunk, is_last, *, runner, tokenizer) -> StreamEvent``
-  - ``StreamingKVOverflowError`` —— KV cache 容量不够时抛出
-
-PROMPT 里禁止的"伪流式"是"每 chunk 从头重跑 encoder + 从头 decode"。策略 E
-的 encoder 仍然是增量(只对新 chunk 跑 encode_audio),decoder 的 chat prefix
-KV 永久缓存不重跑,只有 `[audio_pad * N_k + chat_suffix + committed]` 这段做
-批量 prefill 刷新 cross-attn。随着 chunk 增长 prefill 成本 O(K²) 累积,但
-batched prefill 比逐 token 生成快 10-20×,实际 CPU 开销在 30s 以内可接受
-(spike 实测 10.6s 音频最后 chunk 延迟 543ms)。
+升级要点:
+  1. **6s 滑动编码窗** (``ENCODER_WINDOW_SEC = 6.0``):
+     不再对孤立的 2s slice 单独归一化编码(此前 2s 边界 cosine sim 跌至 0.16,
+     跨边界英文词会被撕裂)。窗口内音频累积到 6s 才冻结进 ``frozen_af_pieces``，
+     同时维护全局 ``running_log_mel_max``，防止静音段被局部归一化放大成幻觉，
+     也防止 encoder.int8.onnx 跨长距离全局 attention 抹掉嵌入英文段。
+  2. **长音频滑窗 (35 轮)**:
+     ``audio_features`` 超过 ``MAX_AUDIO_TOKENS = 700`` 时折叠截尾；
+     ``committed_tokens`` 超过 ``MAX_COMMITTED_TOKENS = 400`` 时仅对 prefill
+     slice 截尾（``state.committed_tokens`` 本体保持完整）。
+  3. **两阶段 ``language None`` 门控 + ``<asr_text>`` 中性锚定**:
+     在 ``mixed`` 模式下，首段检测到语音时先探测 2 token 排除 ``language None``
+     (静音 / 噪声 0% 热词泄漏)，再 rewind KV 游标直接喂 ``<asr_text>``，避免
+     chunk 0 锁定 ``language Chinese`` 后丢弃或翻译后续英文。
+  4. **``ROLLBACK_TOKENS = 3`` + 智能边界 holdback**:
+     默认保留 3 个未定稿 token（避免中英混合边界的英文片段被整体回退丢弃，
+     同时提升首字响应），并在 commit 边界动态扩展 holdback 至最多 16 token，
+     避开未完结的英文词、中文数字前缀和自定义替换词前缀。
+  5. **``<|endoftext|>`` 停机 + 重复循环检测**。
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from daobidao.logger import get_logger
+from daobidao.postprocess.itn import ends_with_pending_numeral
+from daobidao.postprocess.replacements import ends_with_replacement_prefix
 from daobidao.stt.base import (
     STREAMING_CHUNK_SAMPLES,
     STREAMING_CHUNK_SEC,
@@ -35,68 +38,52 @@ from daobidao.stt.base import (
 )
 from daobidao.stt.qwen3._feature import (
     N_FFT,
-    log_mel_spectrogram,
+    SAMPLE_RATE,
+    compute_raw_log_mel,
+    normalize_log_mel,
 )
 from daobidao.stt.qwen3._onnx_runner import Qwen3ONNXRunner
-from daobidao.stt.qwen3._postprocess import parse_asr_output
+from daobidao.stt.qwen3._postprocess import (
+    is_hotword_echo,
+    is_repetition_loop,
+    parse_asr_output,
+)
 from daobidao.stt.qwen3._prompt import (
     AUDIO_END,
     AUDIO_START,
     IM_END,
     IM_START,
+    LANGUAGE_MODE_PREFIX,
 )
 from daobidao.stt.qwen3._tokenizer import Qwen3Tokenizer
 
 logger = get_logger(__name__)
 
 # --------------------------------------------------------------------------
-# Streaming knobs (常量,本轮不暴露到 UI)
+# Streaming knobs
 # --------------------------------------------------------------------------
 
-# CHUNK_SIZE_SEC / CHUNK_SIZE_SAMPLES 在 stt.base 里定义,编排层也要用。
-# 下面两个别名是为了本模块内部代码可读性,保持跟旧名一致。
 CHUNK_SIZE_SEC = STREAMING_CHUNK_SEC
 CHUNK_SIZE_SAMPLES = STREAMING_CHUNK_SAMPLES
 
-ROLLBACK_TOKENS = 3
-"""每步生成后保留为 pending 的尾部 token 数(marker 之后的 transcript 尾巴)。
-下一 chunk 会把整段 pending 丢弃重新生成,让最近的决策能根据新音频纠正。
+# 6s 滚动编码窗: 防止 encoder.int8.onnx 跨长距离全局 attention 抹掉中英混合中的英文段
+ENCODER_WINDOW_SEC = 6.0
+ENCODER_WINDOW_SAMPLES = int(ENCODER_WINDOW_SEC * SAMPLE_RATE)
 
-调优历程:
-- Plan agent 最初估中文 BPE + 模型决策延迟下 5 不够,建议 10
-- 28 轮上线发现 10 太保守:真机需要说 ~13+ 个 transcript token 才能触发第一次
-  commit(rollback=10 意味着新生成的内容 token 至少要超过 10 才会有剩余溢出
-  committed),感受上"说了好多话才出一次字"
-- Spike 实测 zh.wav rollback 命中率 0% —— 干净朗读下模型决策稳定,rollback
-  其实是"保险而非救命药",留小一点更符合流式体验
-- 最终定 3:对应 ~1-2 个汉字的尾部缓冲,边界决策还有修正机会,但不至于
-  把整段 transcript 都憋着不贴
-"""
+# 保留 3 个未定稿 token: 防止中英混合时整段英文被回退丢弃，同时边界由 holdback 保护
+ROLLBACK_TOKENS = 3
+
+# 智能边界 holdback 上限，防止 pending 无限期不吐字
+MAX_HOLDBACK_TOKENS = 16
 
 MAX_NEW_TOKENS_PER_CHUNK = 32
-"""每步自回归生成的硬上限,防止模型在某 chunk 停不下来。"""
 
+# 长音频滑窗 (35 轮): audio_features 超此值时折叠 pieces 并截尾保留最后 N 个
 MAX_AUDIO_TOKENS = 700
-"""滑窗:audio_features 累计超此值时,折叠 pieces 并截尾保留最后 N 个。
-
-35 轮加入。预算来自 ``max_total_len=1200`` -
-chat_prefix(~30) - chat_suffix(~5) - MAX_NEW_TOKENS_PER_CHUNK(32) = 1133,
-分给 audio + committed。
-
-起始 700:对应 ~56-70s 等效音频(假设 ~10-12.5 token/s,实测可调)。
-搭配 MAX_COMMITTED_TOKENS=400,总 1100 ≤ 1133,留 33 token 防 off-by-one。
-"""
-
+# 长音频滑窗 (35 轮): committed_tokens 超此值时仅截 prefill slice(state 本体不动)
 MAX_COMMITTED_TOKENS = 400
-"""滑窗:committed_tokens 超此值时,只截 prefill slice(state 本体不动)。
 
-state.committed_tokens 跟 committed_text 强绑定,改本体会让粘贴出去的字
-和内部记录不一致 → 重复粘贴或漏字。所以滑窗只在拼 mid_ids 时切片。
-
-起始 400:覆盖最近 ~80-130s 历史 committed 上下文,够维持衔接连贯。
-"""
-
-# log_mel_spectrogram 最小可接受长度:reflect pad 需要 audio >= N_FFT // 2
+# log_mel_spectrogram 最小可接受长度: reflect pad 需要 audio >= N_FFT // 2
 _MIN_CHUNK_SAMPLES_FOR_MEL = N_FFT // 2 + 1
 
 
@@ -117,37 +104,39 @@ class Qwen3StreamState:
 
     # --- decoder KV cache ---
     caches: list[np.ndarray]
-    """Layer-wise KV cache,长度 2*num_layers,由 :meth:`Qwen3ONNXRunner.alloc_decoder_caches` 分配。"""
 
-    # --- 音频累积 ---
-    audio_features_pieces: list[np.ndarray] = field(default_factory=list)
-    """每 chunk 新 encode 出的 audio_features,长度 = chunk 数。
-    调 decoder 时 ``np.concatenate(pieces, axis=1)``。"""
+    # --- 解码策略与防泄漏 ---
+    language_mode: str = "mixed"
+    system_prompt: str = ""
+    hotwords: tuple[str, ...] = ()
+    none_id: int | None = None
+    pad_id: int | None = None
+    asr_text_id: int | None = None
+    replacement_keys: tuple[str, ...] = ()
+    speech_started: bool = False
+
+    # --- 音频累积(6s 滑动编码窗) ---
+    frozen_af_pieces: list[np.ndarray] = field(default_factory=list)
+    window_audio: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float32)
+    )
+    running_log_mel_max: float | None = None
 
     pending_audio: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.float32)
     )
-    """积累但不够 ``CHUNK_SIZE_SAMPLES`` 的尾巴音频,等下次再处理。"""
-
     total_audio_samples: int = 0
-    """累计接收到的音频 sample 数(含 pending_audio + 已处理 chunks)。
-    用于编排层判断是否接近 KV cache 上限。"""
 
     # --- 文本状态 ---
     committed_tokens: list[int] = field(default_factory=list)
-    """已 commit 的文本 token(不含 prompt / 特殊 token)。
-    编排层通过 :class:`StreamEvent` 的 ``committed_delta`` 看到新增。"""
-
     pending_tokens: list[int] = field(default_factory=list)
-    """最近一步生成但未 commit 的尾部 token,下一 chunk 全部丢弃重做。"""
-
     committed_text: str = ""
-    """``tokenizer.decode(committed_tokens)`` 的累积结果。每步 diff 出
-    ``committed_delta`` 供粘贴。单独维护是因为按 token 切片解码会在多字节
-    字符边界产生替换字符 / 截断 bug(中文 UTF-8 多字节)。"""
-
     chunk_count: int = 0
-    """已处理的 chunk 数(仅做诊断 / logging 用)。"""
+
+    @property
+    def audio_features_pieces(self) -> list[np.ndarray]:
+        """向后兼容别名: 返回已冻结的 encoder feature 片段列表。"""
+        return self.frozen_af_pieces
 
 
 # --------------------------------------------------------------------------
@@ -155,19 +144,38 @@ class Qwen3StreamState:
 # --------------------------------------------------------------------------
 
 
+def _resolve_none_id(tokenizer: Qwen3Tokenizer) -> int | None:
+    try:
+        ids = tokenizer.encode(" None")
+    except Exception:
+        return None
+    return ids[0] if len(ids) == 1 else None
+
+
+def _clear_cache_slice(
+    caches: list[np.ndarray], start: int, length: int
+) -> None:
+    if not caches:
+        return
+    end = start + length
+    for arr in caches:
+        arr[:, start:end, :, :] = 0.0
+
+
 def init_stream_state(
-    runner: Qwen3ONNXRunner, tokenizer: Qwen3Tokenizer
+    runner: Qwen3ONNXRunner,
+    tokenizer: Qwen3Tokenizer,
+    *,
+    system_prompt: str = "",
+    language_mode: str = "mixed",
+    replacement_keys: tuple[str, ...] = (),
+    hotwords: tuple[str, ...] = (),
 ) -> Qwen3StreamState:
-    """初始化一次流式周期:prefill chat prefix 到 KV cache。
-
-    chat prefix = ``<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>``
-    (6 个 token),这段 KV 整个 stream 期间保持不变,每 chunk 只重 prefill
-    其后的 ``[audio_pad * N_k + chat_suffix + committed]``。
-
-    audio_pad_id / eos_id 等常量也在这里一次性解析,避免 stream_step 每次
-    再查。
-    """
-    chat_prefix = f"{IM_START}system\n{IM_END}\n{IM_START}user\n{AUDIO_START}"
+    """初始化一次流式周期: prefill chat prefix (含可选热词) 到 KV cache。"""
+    chat_prefix = (
+        f"{IM_START}system\n{system_prompt}{IM_END}\n"
+        f"{IM_START}user\n{AUDIO_START}"
+    )
     chat_suffix = f"{AUDIO_END}{IM_END}\n{IM_START}assistant\n"
 
     chat_prefix_ids = tokenizer.encode(chat_prefix)
@@ -179,12 +187,6 @@ def init_stream_state(
         raise RuntimeError("tokenizer 缺 audio_pad_id / eos_id,无法启动流式")
 
     caches = runner.alloc_decoder_caches()
-
-    # 初始 prefill: chat prefix 在 cur_len=0 处写入 KV。
-    # 这几个 token 都是 chat template(不是 audio_pad),它们的 cross-attn
-    # 输出值对整体生成影响小,用 1 slot 的零 audio_features 作为 dummy。
-    # last dim 必须匹配 runner 当前 variant 的 encoder hidden:
-    # 0.6B = 1024, 1.7B = 2048。
     dummy_af = np.zeros((1, 1, runner.audio_feature_dim), dtype=np.float32)
     runner.decoder_step(
         np.array([chat_prefix_ids], dtype=np.int64),
@@ -199,7 +201,136 @@ def init_stream_state(
         audio_pad_id=audio_pad_id,
         eos_id=eos_id,
         caches=caches,
+        language_mode=language_mode,
+        system_prompt=system_prompt,
+        hotwords=tuple(hotwords),
+        none_id=_resolve_none_id(tokenizer),
+        pad_id=getattr(tokenizer, "pad_id", None),
+        asr_text_id=getattr(tokenizer, "asr_text_id", None),
+        replacement_keys=tuple(replacement_keys),
     )
+
+
+def _encode_windowed(
+    state: Qwen3StreamState,
+    encode_slice: np.ndarray,
+    runner: Qwen3ONNXRunner,
+) -> np.ndarray | None:
+    """将新音频追加进 6s 滚动编码窗，冻结满窗块并强制 MAX_AUDIO_TOKENS 滑窗。"""
+    if encode_slice.size > 0:
+        state.window_audio = np.concatenate([state.window_audio, encode_slice])
+
+    while state.window_audio.size >= ENCODER_WINDOW_SAMPLES:
+        block = state.window_audio[:ENCODER_WINDOW_SAMPLES]
+        state.window_audio = state.window_audio[ENCODER_WINDOW_SAMPLES:]
+        raw_mel = compute_raw_log_mel(block)
+        block_max = float(raw_mel.max())
+        if (
+            state.running_log_mel_max is None
+            or block_max > state.running_log_mel_max
+        ):
+            state.running_log_mel_max = block_max
+        mel = normalize_log_mel(raw_mel, max_val=state.running_log_mel_max)
+        state.frozen_af_pieces.append(runner.encode_audio(mel))
+
+    # 滑窗折叠: 避免 frozen_af_pieces 无限增长。
+    if state.frozen_af_pieces:
+        total_frozen = sum(p.shape[1] for p in state.frozen_af_pieces)
+        if total_frozen > MAX_AUDIO_TOKENS or (
+            total_frozen == MAX_AUDIO_TOKENS and len(state.frozen_af_pieces) > 1
+        ):
+            folded = np.concatenate(state.frozen_af_pieces, axis=1)
+            state.frozen_af_pieces = [folded[:, -MAX_AUDIO_TOKENS:, :]]
+
+    tail_af: np.ndarray | None = None
+    if state.window_audio.size >= _MIN_CHUNK_SAMPLES_FOR_MEL:
+        raw_tail = compute_raw_log_mel(state.window_audio)
+        tail_max = float(raw_tail.max())
+        if (
+            state.running_log_mel_max is None
+            or tail_max > state.running_log_mel_max
+        ):
+            state.running_log_mel_max = tail_max
+        mel_tail = normalize_log_mel(
+            raw_tail, max_val=state.running_log_mel_max
+        )
+        tail_af = runner.encode_audio(mel_tail)
+
+    pieces: list[np.ndarray] = list(state.frozen_af_pieces)
+    if tail_af is not None:
+        pieces.append(tail_af)
+
+    if not pieces:
+        return None
+    audio_features = (
+        pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=1)
+    )
+    if audio_features.shape[1] > MAX_AUDIO_TOKENS:
+        audio_features = audio_features[:, -MAX_AUDIO_TOKENS:, :]
+        if tail_af is None:
+            state.frozen_af_pieces = [audio_features]
+        else:
+            keep_frozen = max(0, MAX_AUDIO_TOKENS - tail_af.shape[1])
+            if keep_frozen == 0:
+                state.frozen_af_pieces = []
+            else:
+                frozen = np.concatenate(state.frozen_af_pieces, axis=1)
+                state.frozen_af_pieces = [frozen[:, -keep_frozen:, :]]
+    return audio_features
+
+
+def _should_hold_boundary(
+    cand_delta: str,
+    pending_tail: str,
+    replacement_keys: tuple[str, ...],
+) -> bool:
+    """判断是否应再回退 1 个 token，以免撕裂英文词/中文数字/替换词。"""
+    if not cand_delta:
+        return False
+    last = cand_delta[-1]
+    if last.isascii() and last.isalnum():
+        if not pending_tail:
+            return False
+        first = pending_tail[0]
+        if first.isascii() and (first.isalnum() or first in ("'", "-", ".")):
+            return True
+    if ends_with_pending_numeral(cand_delta):
+        return True
+    return bool(
+        replacement_keys
+        and ends_with_replacement_prefix(cand_delta, replacement_keys)
+    )
+
+
+def _apply_boundary_holdback(
+    state: Qwen3StreamState,
+    new_generated: list[int],
+    commit_count: int,
+    *,
+    min_commit: int,
+    tokenizer: Qwen3Tokenizer,
+) -> int:
+    """回退 commit_count 以避开英文词/中文数字/替换词边界。"""
+    while (
+        commit_count > min_commit
+        and (len(new_generated) - commit_count) < MAX_HOLDBACK_TOKENS
+    ):
+        cand_raw = tokenizer.decode(
+            state.committed_tokens + new_generated[:commit_count],
+            skip_special_tokens=True,
+        )
+        cand_text = parse_asr_output(cand_raw)
+        cand_delta = cand_text[len(state.committed_text) :]
+        pending_tail = tokenizer.decode(
+            new_generated[commit_count:], skip_special_tokens=True
+        )
+        if _should_hold_boundary(
+            cand_delta, pending_tail, state.replacement_keys
+        ):
+            commit_count -= 1
+        else:
+            break
+    return commit_count
 
 
 def stream_step(
@@ -210,17 +341,7 @@ def stream_step(
     runner: Qwen3ONNXRunner,
     tokenizer: Qwen3Tokenizer,
 ) -> StreamEvent:
-    """增量喂一段音频,返回本步 committed 增量。
-
-    - 未凑够 ``CHUNK_SIZE_SAMPLES`` 且 not is_last → 原地累积,返回空 StreamEvent
-    - 凑够或 is_last → encode 新 chunk → 追加 audio_features → 重 prefill
-      ``[audio_pad * n_af + chat_suffix + committed]`` → 自回归生成 ≤
-      ``MAX_NEW_TOKENS_PER_CHUNK`` 个 token → 切 commit / pending
-
-    is_last=True 时把所有新生成 token 全部 commit(pending 清空),并尝试把
-    `pending_audio` 里的零头也跑完。
-    """
-    # 把本 chunk 新来的音频拼到 pending_audio
+    """增量喂一段音频,返回本步 committed 增量。"""
     if audio_chunk.ndim != 1:
         raise ValueError(
             f"stream_step expects 1D audio chunk, got shape {audio_chunk.shape}"
@@ -232,7 +353,6 @@ def stream_step(
         state.pending_audio = np.concatenate([state.pending_audio, audio_chunk])
         state.total_audio_samples += audio_chunk.size
 
-    # 未凑够 chunk size,且不是最后一步 —— 什么都不做
     if not is_last and state.pending_audio.size < CHUNK_SIZE_SAMPLES:
         return StreamEvent(
             committed_delta="",
@@ -240,11 +360,13 @@ def stream_step(
             is_final=False,
         )
 
-    # 最后一步且没有任何积累音频(用户瞬按瞬松) —— flush pending + 结束
-    if is_last and state.pending_audio.size < _MIN_CHUNK_SAMPLES_FOR_MEL:
+    if (
+        is_last
+        and state.pending_audio.size < _MIN_CHUNK_SAMPLES_FOR_MEL
+        and not state.window_audio.size
+    ):
         return _finalize_empty(state, tokenizer)
 
-    # --- encode 本 chunk 的音频 ---
     encode_slice = state.pending_audio
     state.pending_audio = np.zeros(0, dtype=np.float32)
 
@@ -253,46 +375,62 @@ def stream_step(
         chunk_idx=state.chunk_count,
         is_last=is_last,
         encode_slice_samples=int(encode_slice.size),
+        window_audio_samples=int(state.window_audio.size),
         committed_token_count=len(state.committed_tokens),
         pending_token_count=len(state.pending_tokens),
     )
 
-    mel = log_mel_spectrogram(encode_slice)
-    new_af = runner.encode_audio(mel)
-    state.audio_features_pieces.append(new_af)
+    audio_features = _encode_windowed(state, encode_slice, runner)
+    if audio_features is None:
+        return _finalize_empty(state, tokenizer)
+    if is_last:
+        # 末段收尾: 将尾部窗口结果一并封入 frozen_af_pieces, 保证滑窗后单片且完整
+        state.frozen_af_pieces = [audio_features]
+        state.window_audio = np.zeros(0, dtype=np.float32)
+    # 动态 KV 预算 (避免热词 chat_prefix_ids 或两阶段 anchor_prefix 挤爆 max_total_len)
+    anchor_reserve = (
+        4
+        if not state.speech_started
+        and not state.committed_tokens
+        and state.language_mode in ("zh", "en")
+        else 0
+    )
+    avail_kv = max(
+        0,
+        runner.max_total_len
+        - len(state.chat_prefix_ids)
+        - len(state.chat_suffix_ids)
+        - MAX_NEW_TOKENS_PER_CHUNK
+        - anchor_reserve,
+    )
+    audio_cap = min(MAX_AUDIO_TOKENS, avail_kv)
+    committed_cap = min(MAX_COMMITTED_TOKENS, max(0, avail_kv - audio_cap))
+    if avail_kv < MAX_AUDIO_TOKENS + MAX_COMMITTED_TOKENS:
+        committed_cap = min(
+            MAX_COMMITTED_TOKENS,
+            max(min(256, avail_kv // 3), avail_kv - audio_cap),
+        )
+        audio_cap = min(MAX_AUDIO_TOKENS, max(0, avail_kv - committed_cap))
 
-    # 拼接所有 audio_features
-    audio_features = np.concatenate(state.audio_features_pieces, axis=1)
-
-    # --- 滑动窗口 (round 35) ---
-    # audio 端:超 MAX_AUDIO_TOKENS 时只保留最后 N 个,并把 pieces 折叠为
-    # 单片(否则下次 stream_step 又会从所有 pieces 重新 concat,白滑)。
-    if audio_features.shape[1] > MAX_AUDIO_TOKENS:
-        audio_features = audio_features[:, -MAX_AUDIO_TOKENS:, :]
-        state.audio_features_pieces = [audio_features]
-
+    if audio_features.shape[1] > audio_cap:
+        audio_features = audio_features[:, -audio_cap:, :]
+        state.frozen_af_pieces = [audio_features]
     n_af = audio_features.shape[1]
 
-    # committed 端:只截 prefill slice,**不动 state 本体**。state.committed_tokens
-    # 跟 committed_text 强绑定,改本体会让粘贴出去的字和内部记录不一致。marker
-    # tracking (见下文 line 350) 扫的也是 state 本体,所以滑窗对 marker 检测
-    # 透明。
-    if len(state.committed_tokens) > MAX_COMMITTED_TOKENS:
-        committed_for_prefill = state.committed_tokens[-MAX_COMMITTED_TOKENS:]
+    # committed 端滑窗 (35 轮): 只截 prefill slice,不动 state.committed_tokens 本体
+    if len(state.committed_tokens) > committed_cap:
+        committed_for_prefill = (
+            state.committed_tokens[-committed_cap:] if committed_cap > 0 else []
+        )
     else:
         committed_for_prefill = state.committed_tokens
 
-    # --- 构造 mid_ids = [audio_pad * n_af + chat_suffix + committed] ---
-    # pending 全部丢弃:每 chunk 都从 committed 尾部重新生成
     mid_ids = (
         [state.audio_pad_id] * n_af
         + state.chat_suffix_ids
         + committed_for_prefill
     )
 
-    # --- 检查 KV cache 预算 ---
-    # 重 prefill 从 cur_len = len(chat_prefix) 开始,加 mid_ids 占位,再为
-    # 生成留 MAX_NEW_TOKENS_PER_CHUNK
     prefill_start = len(state.chat_prefix_ids)
     prefill_end = prefill_start + len(mid_ids)
     need = prefill_end + MAX_NEW_TOKENS_PER_CHUNK
@@ -303,9 +441,6 @@ def stream_step(
             f"(audio_features={n_af}, committed={len(state.committed_tokens)})"
         )
 
-    # --- 重 prefill mid 段 ---
-    # 注意:这会覆写 cache 里 [prefill_start, prefill_end) 的所有位置,
-    # 包括上一轮 chunk 写在那里的内容。chat_prefix KV 保持不变。
     prefill_logits = runner.decoder_step(
         np.array([mid_ids], dtype=np.int64),
         audio_features,
@@ -313,21 +448,82 @@ def stream_step(
         prefill_start,
     )
 
-    # --- 自回归生成本 chunk 的新 token ---
-    new_generated, _ = _greedy_decode(
-        runner=runner,
-        first_logits=prefill_logits,
-        audio_features=audio_features,
-        caches=state.caches,
-        eos_id=state.eos_id,
-        cur_len=prefill_end,
-        max_new=MAX_NEW_TOKENS_PER_CHUNK,
+    stop_ids: set[int] = {state.eos_id}
+    if state.pad_id is not None:
+        stop_ids.add(state.pad_id)
+
+    asr_text_id = state.asr_text_id
+    use_two_stage_gate = (
+        not state.speech_started
+        and not state.committed_tokens
+        and state.language_mode in ("mixed", "zh", "en")
+        and asr_text_id is not None
+        and state.none_id is not None
     )
 
-    # 日志:模型本 chunk 生成的原始 token 序列 + 未过 parse_asr_output 的原文。
-    # 这是**调试流式识别怪异行为的关键抓手**。parse_asr_output 会按 <asr_text>
-    # marker 剪裁,如果 marker 未出现就返回整段原文 —— 比如 "language Chinese"
-    # 这种 scaffolding 前缀就可能这样漏出来。
+    anchor_prefix: list[int] = []
+    decode_logits = prefill_logits
+    decode_cur_len = prefill_end
+
+    if use_two_stage_gate:
+        t0 = int(np.argmax(prefill_logits[0, -1]))
+        if t0 in stop_ids:
+            state.chunk_count += 1
+            return StreamEvent(
+                committed_delta="",
+                pending_text="",
+                is_final=is_last,
+            )
+        l1 = runner.decoder_step(
+            np.array([[t0]], dtype=np.int64),
+            audio_features,
+            state.caches,
+            prefill_end,
+        )
+        t1 = int(np.argmax(l1[0, -1]))
+        if t1 == state.none_id:
+            logger.debug(
+                "stream_step_non_speech",
+                chunk_idx=state.chunk_count,
+                is_last=is_last,
+                probe_ids=[t0, t1],
+            )
+            state.chunk_count += 1
+            return StreamEvent(
+                committed_delta="",
+                pending_text="",
+                is_final=is_last,
+            )
+
+        state.speech_started = True
+        _clear_cache_slice(state.caches, prefill_end, 2)
+        if state.language_mode == "mixed":
+            assert asr_text_id is not None
+            anchor_prefix = [asr_text_id]
+        else:
+            anchor_prefix = tokenizer.encode(
+                LANGUAGE_MODE_PREFIX[state.language_mode]
+            )
+        for aid in anchor_prefix:
+            decode_logits = runner.decoder_step(
+                np.array([[aid]], dtype=np.int64),
+                audio_features,
+                state.caches,
+                decode_cur_len,
+            )
+            decode_cur_len += 1
+
+    decoded_tail, _ = _greedy_decode(
+        runner=runner,
+        first_logits=decode_logits,
+        audio_features=audio_features,
+        caches=state.caches,
+        stop_ids=stop_ids,
+        cur_len=decode_cur_len,
+        max_new=MAX_NEW_TOKENS_PER_CHUNK,
+    )
+    new_generated = anchor_prefix + decoded_tail
+
     raw_decoded = tokenizer.decode(new_generated, skip_special_tokens=True)
     logger.debug(
         "stream_step_generated",
@@ -339,30 +535,8 @@ def stream_step(
         raw_decoded=raw_decoded,
     )
 
-    # --- commit / pending 切分 ---
-    # 注意 1:EOS 并不意味着"用户说完了" —— greedy decode 每个 chunk 都会命中 EOS
-    # (模型在当前可见音频的末尾生成 EOS 作为"这段音频讲到这"的边界)。如果以
-    # "命中 EOS 就全 commit"为快捷,就会把每 chunk 尾部的 "。" + 半个词 paste
-    # 出去。rollback 窗口就是为这种场景存在的。
-    #
-    # 注意 2(28 轮真机踩到的 bug):Qwen3-ASR 每次生成是
-    # `[language, Chinese, <asr_text>, 真 transcript..., <|im_end|>]` 的结构
-    # —— 前 2-3 个 scaffolding token 永远在最前面。直接按"commit 前 N,pending
-    # 后 ROLLBACK"切会把 `[language, Chinese]` 切进 committed,parse_asr_output
-    # 找不到 `<asr_text>` marker 就把整段原样返回,用户看到 "language Chinese"。
-    #
-    # 修法 —— **marker-anchored split**:
-    #   1. 找 `<asr_text>` marker 在 `committed + new_generated` 里的位置
-    #   2. marker 及之前的全部 token 无条件 commit(scaffolding 在 committed 里
-    #      无害,parse_asr_output 会从 marker 起截掉前缀)
-    #   3. marker 之后的 transcript 尾巴留最后 ROLLBACK_TOKENS 个进 pending,
-    #      其余 commit
-    #   4. 如果整个序列都没 marker(模型吐了 scaffolding 就 EOS,极短 / 噪声音
-    #      频常见),`deferred` 归 pending 等下一 chunk
-    #
-    # 关键:first commit 只依赖"模型吐出 marker",不依赖"生成的 token 数超过
-    # 某阈值"—— 大幅降低"说完好久才出字"的延迟。
-    asr_text_id = tokenizer.asr_text_id
+    # --- marker-anchored split + smart boundary holdback ---
+    prev_committed_len = len(state.committed_tokens)
     committed_has_marker = (
         asr_text_id is not None and asr_text_id in state.committed_tokens
     )
@@ -372,9 +546,15 @@ def stream_step(
         state.pending_tokens = []
         split_mode = "is_last"
     elif committed_has_marker:
-        # 已经过了 marker 阶段,正常 rollback:commit 前 N-ROLLBACK,pending 后
-        # ROLLBACK;committed 一定含 marker(不变),满足 invariant
         commit_count = max(0, len(new_generated) - ROLLBACK_TOKENS)
+        if commit_count > 0:
+            commit_count = _apply_boundary_holdback(
+                state,
+                new_generated,
+                commit_count,
+                min_commit=0,
+                tokenizer=tokenizer,
+            )
         if commit_count > 0:
             state.committed_tokens.extend(new_generated[:commit_count])
             state.pending_tokens = new_generated[commit_count:]
@@ -383,7 +563,6 @@ def stream_step(
             state.pending_tokens = new_generated
             split_mode = "normal_short"
     else:
-        # committed 里还没 marker,看本次 new_generated 是否带上了
         marker_idx_in_new = -1
         if asr_text_id is not None:
             try:
@@ -392,32 +571,45 @@ def stream_step(
                 marker_idx_in_new = -1
 
         if marker_idx_in_new < 0:
-            # 模型还没吐 marker → 全部归 pending,等下一 chunk 再看
             state.pending_tokens = new_generated
             split_mode = "deferred_no_marker"
         else:
-            # marker 首次出现:marker 及之前全部 commit;marker 之后的尾巴
-            # 留最后 ROLLBACK 进 pending
             post_marker = new_generated[marker_idx_in_new + 1 :]
             tail_pending_n = min(len(post_marker), ROLLBACK_TOKENS)
             commit_up_to = len(new_generated) - tail_pending_n
+            commit_up_to = _apply_boundary_holdback(
+                state,
+                new_generated,
+                commit_up_to,
+                min_commit=marker_idx_in_new + 1,
+                tokenizer=tokenizer,
+            )
             state.committed_tokens.extend(new_generated[:commit_up_to])
             state.pending_tokens = new_generated[commit_up_to:]
             split_mode = "first_marker"
 
     state.chunk_count += 1
 
-    # --- 计算 committed_delta(避免跨字节边界 bug) ---
+    # --- 计算 committed_delta ---
     committed_raw = tokenizer.decode(
         state.committed_tokens, skip_special_tokens=True
     )
-    # 二道保护:即使上面的切分让 scaffolding 滑进来了(或者 is_last 遇到了
-    # "全是 scaffolding 没 marker" 的极端情况),committed_raw 不含
-    # <asr_text> 就拒绝贴。安全兜底。
     if asr_text_id is not None and asr_text_id not in state.committed_tokens:
         new_committed_text = ""
     else:
         new_committed_text = parse_asr_output(committed_raw)
+
+    if state.hotwords and is_hotword_echo(new_committed_text, state.hotwords):
+        logger.warning(
+            "stream_hotword_echo_dropped",
+            text=new_committed_text,
+        )
+        del state.committed_tokens[prev_committed_len:]
+        state.pending_tokens = []
+        if not state.committed_tokens:
+            state.speech_started = False
+        new_committed_text = state.committed_text
+
     committed_delta = new_committed_text[len(state.committed_text) :]
     state.committed_text = new_committed_text
 
@@ -428,7 +620,7 @@ def stream_step(
 
     logger.debug(
         "stream_step_split",
-        chunk_idx=state.chunk_count - 1,  # 这 chunk 已 +1,用它原本的序号
+        chunk_idx=state.chunk_count - 1,
         is_last=is_last,
         split_mode=split_mode,
         committed_total=len(state.committed_tokens),
@@ -458,21 +650,20 @@ def _greedy_decode(
     first_logits: np.ndarray,
     audio_features: np.ndarray,
     caches: list[np.ndarray],
-    eos_id: int,
+    stop_ids: set[int],
     cur_len: int,
     max_new: int,
 ) -> tuple[list[int], int]:
-    """贪心自回归:从 first_logits 起循环喂 argmax,直到 EOS 或上限。
-
-    Returns (generated_token_ids, final_cur_len).
-    """
+    """贪心自回归: 从 first_logits 起循环喂 argmax，直到 stop token / 重复 / 上限。"""
     generated: list[int] = []
     logits = first_logits
     for _ in range(max_new):
         nid = int(np.argmax(logits[0, -1]))
-        if nid == eos_id:
+        if nid in stop_ids:
             break
         generated.append(nid)
+        if is_repetition_loop(generated):
+            break
         if cur_len + 1 > runner.max_total_len:
             raise StreamingKVOverflowError(
                 f"KV cache overflow during generation at cur_len={cur_len}"
@@ -490,13 +681,19 @@ def _greedy_decode(
 def _finalize_empty(
     state: Qwen3StreamState, tokenizer: Qwen3Tokenizer
 ) -> StreamEvent:
-    """is_last=True 但没有可处理音频:把 pending 并入 committed 即可。"""
+    """is_last=True 但没有可处理音频: 把 pending 并入 committed 即可。"""
     if state.pending_tokens:
+        prev_committed_len = len(state.committed_tokens)
         state.committed_tokens.extend(state.pending_tokens)
         state.pending_tokens = []
         new_committed_text = parse_asr_output(
             tokenizer.decode(state.committed_tokens, skip_special_tokens=True)
         )
+        if state.hotwords and is_hotword_echo(
+            new_committed_text, state.hotwords
+        ):
+            del state.committed_tokens[prev_committed_len:]
+            new_committed_text = state.committed_text
         committed_delta = new_committed_text[len(state.committed_text) :]
         state.committed_text = new_committed_text
     else:
