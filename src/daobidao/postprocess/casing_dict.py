@@ -30,10 +30,8 @@ logger = get_logger(__name__)
 CASING_DICT_TTL_SECONDS = 7 * 24 * 3600.0
 
 AUTOCORRECT_URLS: tuple[str, ...] = (
-    "https://cdn.jsdelivr.net/gh/huacnlee/autocorrect@main/"
-    ".autocorrectrc.template",
-    "https://raw.githubusercontent.com/huacnlee/autocorrect/main/"
-    ".autocorrectrc.template",
+    "https://cdn.jsdelivr.net/gh/huacnlee/autocorrect@main/.autocorrectrc.template",
+    "https://raw.githubusercontent.com/huacnlee/autocorrect/main/.autocorrectrc.template",
 )
 
 CASE_POLICE_FILES: tuple[str, ...] = (
@@ -45,10 +43,8 @@ CASE_POLICE_FILES: tuple[str, ...] = (
 )
 
 CASE_POLICE_BASES: tuple[str, ...] = (
-    "https://cdn.jsdelivr.net/gh/made-in-common/case-police@main/"
-    "packages/case-police/dict",
-    "https://raw.githubusercontent.com/made-in-common/case-police/main/"
-    "packages/case-police/dict",
+    "https://cdn.jsdelivr.net/gh/made-in-common/case-police@main/packages/case-police/dict",
+    "https://raw.githubusercontent.com/made-in-common/case-police/main/packages/case-police/dict",
 )
 
 # Everyday English/French words or upstream typos that must not be auto-imported
