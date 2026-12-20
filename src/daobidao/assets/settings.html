@@ -77,9 +77,31 @@
     min-width: 180px;
     cursor: pointer;
   }
-  select:focus {
+  select:focus, input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, textarea:focus {
     outline: none;
     border-color: var(--primary);
+  }
+  .text-input {
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+    min-width: 220px;
+    background: white;
+  }
+  .text-area {
+    width: 100%;
+    min-height: 76px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+    resize: vertical;
+  }
+  .setting-col {
+    padding: 12px 20px;
+    border-top: 1px solid var(--border);
   }
   /* Toggle switch */
   .switch {
@@ -359,6 +381,140 @@
   </div>
 
   <div class="card">
+    <div class="card-title" data-i18n="settings.recognition">识别与格式优化</div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.language_mode">语种策略</div>
+        <div class="setting-desc" data-i18n="settings.language_mode_desc">中英混合模式可显著减少英文漏识或被误翻成中文</div>
+      </div>
+      <select id="qwen3_language_mode">
+        <option value="mixed" data-i18n="settings.language_mode_mixed">中英混合 (推荐)</option>
+        <option value="auto" data-i18n="settings.language_mode_auto">自动检测</option>
+        <option value="zh" data-i18n="settings.language_mode_zh">中文优先</option>
+        <option value="en" data-i18n="settings.language_mode_en">英文优先</option>
+      </select>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.itn_enabled">智能数字转换 (ITN)</div>
+        <div class="setting-desc" data-i18n="settings.itn_enabled_desc">将口语中文数字自动转为阿拉伯数字（如“一二三”→“123”）</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="pp_itn_enabled">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.cjk_latin_spacing">中英文自动加空格</div>
+        <div class="setting-desc" data-i18n="settings.cjk_latin_spacing_desc">在中英文和独立数字之间插入单个空格</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="pp_cjk_latin_spacing">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.english_casing">技术词汇大小写规范</div>
+        <div class="setting-desc" data-i18n="settings.english_casing_desc">自动规范 macOS、GitHub、TypeScript、API 等大小写</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="pp_english_casing">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.online_casing_dict">在线更新词表</div>
+        <div class="setting-desc" data-i18n="settings.online_casing_dict_desc">后台定期同步开源技术词表（离线自动回退内置词表）</div>
+        <div id="casing_dict_status" class="setting-desc" style="margin-top:2px;">—</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px;">
+        <button class="btn btn-secondary btn-sm" id="casing_dict_refresh_btn"
+          onclick="refreshCasingDict()" data-i18n="settings.casing_dict_refresh_btn">立即更新</button>
+        <label class="switch">
+          <input type="checkbox" id="pp_online_casing_dict">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.remove_fillers">口语语气词清理</div>
+        <div class="setting-desc" data-i18n="settings.remove_fillers_desc">移除句首“嗯/呃/那个”及明显重复口吃</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="pp_remove_fillers">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-col">
+      <div class="setting-label" data-i18n="settings.hotwords">热词 / 专有名词</div>
+      <div class="setting-desc" style="margin-bottom:6px;" data-i18n="settings.hotwords_desc">逗号或换行分隔，引导模型优先识别项目名、人名、术语</div>
+      <textarea id="qwen3_hotwords" class="text-area"
+        data-i18n-placeholder="settings.hotwords_placeholder"
+        placeholder="Kubernetes, TypeScript, daobidao"></textarea>
+    </div>
+    <div class="setting-col">
+      <div class="setting-label" data-i18n="settings.replacements">自定义替换词典</div>
+      <div class="setting-desc" style="margin-bottom:6px;" data-i18n="settings.replacements_desc">每行一条：错词 => 正确词（支持 => / -> / =）</div>
+      <textarea id="pp_replacements" class="text-area"
+        data-i18n-placeholder="settings.replacements_placeholder"
+        placeholder="苦不乐他死 => Kubernetes"></textarea>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title" data-i18n="settings.llm_polish">AI 智能润色（可选）</div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.llm_enabled">启用 AI 润色</div>
+        <div class="setting-desc" data-i18n="settings.llm_enabled_desc">仅在非流式模式生效，支持本地 Ollama 或任意 OpenAI 兼容接口</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="llm_enabled">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.llm_base_url">API 地址</div>
+        <div class="setting-desc" data-i18n="settings.llm_base_url_desc">例如 http://127.0.0.1:11434/v1</div>
+      </div>
+      <input type="text" id="llm_base_url" class="text-input"
+        placeholder="http://127.0.0.1:11434/v1">
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.llm_api_key">API Key</div>
+        <div class="setting-desc" data-i18n="settings.llm_api_key_desc">本地 Ollama 可留空</div>
+      </div>
+      <input type="password" id="llm_api_key" class="text-input" autocomplete="off">
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.llm_model">模型名称</div>
+        <div class="setting-desc" data-i18n="settings.llm_model_desc">例如 qwen3.5:4b</div>
+      </div>
+      <input type="text" id="llm_model" class="text-input" placeholder="qwen3.5:4b">
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label" data-i18n="settings.llm_timeout">超时时间（秒）</div>
+        <div class="setting-desc" data-i18n="settings.llm_timeout_desc">超时将自动回退到规则后处理结果</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px;">
+        <input type="number" id="llm_timeout_s" min="0.5" max="30" step="0.5"
+          style="width:84px; padding:6px 10px; border:1px solid var(--border);
+          border-radius:6px; font-size:13px;">
+        <button class="btn btn-secondary" id="llm_test_btn"
+          onclick="testLlmConnection()" data-i18n="settings.llm_test_btn">测试连接</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <div class="card-title" data-i18n="settings.advanced">高级设置</div>
     <div class="setting-row">
       <div>
@@ -507,6 +663,9 @@ function applyLocale(lang) {
     }
     el.textContent = text;
   });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(function(el) {
+    el.placeholder = i18n(el.getAttribute('data-i18n-placeholder'));
+  });
   // 重建热键下拉（标签需要翻译）
   var sel = document.getElementById('hotkey');
   var curVal = sel.value;
@@ -520,6 +679,7 @@ function applyLocale(lang) {
   });
   // 同步语言下拉选中状态
   document.getElementById('ui_language').value = lang;
+  if (_lastCasingDictSnap) _renderCasingDictStatus(_lastCasingDictSnap);
 }
 
 // --- Toast ---
@@ -560,6 +720,35 @@ async function loadConfig() {
     document.getElementById('stt_variant').value = variant;
     document.getElementById('qwen3_streaming_mode').checked =
       config.qwen3 ? config.qwen3.streaming_mode !== false : true;
+    document.getElementById('qwen3_language_mode').value =
+      (config.qwen3 && config.qwen3.language_mode) || 'mixed';
+    var hotwords = (config.qwen3 && Array.isArray(config.qwen3.hotwords))
+      ? config.qwen3.hotwords : [];
+    document.getElementById('qwen3_hotwords').value = hotwords.join('\n');
+
+    var pp = config.postprocess || {};
+    document.getElementById('pp_itn_enabled').checked = pp.itn_enabled !== false;
+    document.getElementById('pp_cjk_latin_spacing').checked =
+      pp.cjk_latin_spacing !== false;
+    document.getElementById('pp_english_casing').checked =
+      pp.english_casing !== false;
+    document.getElementById('pp_online_casing_dict').checked =
+      pp.online_casing_dict !== false;
+    document.getElementById('pp_remove_fillers').checked =
+      pp.remove_fillers === true;
+    var repl = pp.replacements || {};
+    document.getElementById('pp_replacements').value = Object.keys(repl)
+      .map(function(k) { return k + ' => ' + repl[k]; })
+      .join('\n');
+
+    var llm = config.llm_polish || {};
+    document.getElementById('llm_enabled').checked = llm.enabled === true;
+    document.getElementById('llm_base_url').value =
+      llm.base_url || 'http://127.0.0.1:11434/v1';
+    document.getElementById('llm_api_key').value = llm.api_key || '';
+    document.getElementById('llm_model').value = llm.model || 'qwen3.5:4b';
+    document.getElementById('llm_timeout_s').value =
+      llm.timeout_s !== undefined ? llm.timeout_s : 4.0;
 
     document.getElementById('sound_enabled').checked =
       config.sound ? config.sound.enabled !== false : true;
@@ -636,6 +825,7 @@ async function resetConfig() {
       currentLang = 'zh';
       applyLocale(currentLang);
       loadConfig();
+      loadCasingDictStatus();
     } else {
       showToast(i18n('settings.reset_failed'), 3000);
     }
@@ -783,6 +973,145 @@ async function pollSttSwitchStatus() {
   setTimeout(poll, 500);
 }
 
+function parseHotwordsText(raw) {
+  return (raw || '')
+    .replace(/，/g, ',')
+    .replace(/\n/g, ',')
+    .split(',')
+    .map(function(s) { return s.trim(); })
+    .filter(function(s) { return s.length > 0; });
+}
+
+function parseReplacementsText(raw) {
+  var rules = {};
+  (raw || '').split('\n').forEach(function(line) {
+    var s = line.trim();
+    if (!s || s.startsWith('#')) return;
+    var m = s.match(/\s*(?:=>|->|=)\s*/);
+    if (m && m.index > 0) {
+      var key = s.slice(0, m.index).trim();
+      var val = s.slice(m.index + m[0].length).trim();
+      if (key) {
+        rules[key] = val;
+      }
+    }
+  });
+  return rules;
+}
+
+var _lastCasingDictSnap = null;
+
+function _renderCasingDictStatus(data) {
+  var el = document.getElementById('casing_dict_status');
+  var btn = document.getElementById('casing_dict_refresh_btn');
+  if (!el || !data) return;
+  _lastCasingDictSnap = data;
+  if (data.enabled === false) {
+    el.textContent = i18n('settings.casing_dict_status_disabled')
+      .replace('{builtin}', data.builtin_count);
+    if (btn) btn.disabled = true;
+    return;
+  }
+  if (btn && !data.updating) btn.disabled = false;
+  if (data.updating) {
+    el.textContent = i18n('settings.casing_dict_refreshing');
+    return;
+  }
+  if (data.online_count > 0 && data.updated_at) {
+    var dt = new Date(data.updated_at * 1000).toLocaleDateString();
+    el.textContent = i18n('settings.casing_dict_status_synced')
+      .replace('{total}', data.total_count)
+      .replace('{online}', data.online_count)
+      .replace('{date}', dt);
+  } else {
+    el.textContent = i18n('settings.casing_dict_status_builtin_only')
+      .replace('{builtin}', data.builtin_count);
+  }
+}
+
+async function loadCasingDictStatus() {
+  try {
+    var res = await fetch('/api/postprocess/casing_dict');
+    var data = await res.json();
+    _renderCasingDictStatus(data);
+    return data;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function refreshCasingDict() {
+  var btn = document.getElementById('casing_dict_refresh_btn');
+  if (!btn) return;
+  btn.disabled = true;
+  btn.textContent = i18n('settings.casing_dict_refreshing');
+  try {
+    var res = await fetch('/api/postprocess/casing_dict/refresh', {
+      method: 'POST'
+    });
+    var data = await res.json();
+    _renderCasingDictStatus(data);
+    if (data.enabled === false) return;
+    for (var i = 0; i < 60; i++) {
+      await new Promise(function(r) { setTimeout(r, 250); });
+      data = await loadCasingDictStatus();
+      if (!data || !data.updating) break;
+    }
+    if (data && data.updating) {
+      _renderCasingDictStatus(data);
+    } else if (data && !data.error && data.online_count > 0) {
+      showToast(
+        i18n('settings.casing_dict_refresh_ok')
+          .replace('{online}', data.online_count),
+        2500
+      );
+    } else {
+      showToast(i18n('settings.casing_dict_refresh_failed'), 3500);
+    }
+  } catch (e) {
+    showToast(
+      i18n('settings.casing_dict_refresh_failed') + ': ' + e.message,
+      3500
+    );
+  } finally {
+    btn.disabled = Boolean(
+      (_lastCasingDictSnap && _lastCasingDictSnap.enabled === false)
+      || (_lastCasingDictSnap && _lastCasingDictSnap.updating)
+    );
+    btn.textContent = i18n('settings.casing_dict_refresh_btn');
+  }
+}
+
+async function testLlmConnection() {
+  var btn = document.getElementById('llm_test_btn');
+  var orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = i18n('settings.llm_testing');
+  try {
+    var res = await fetch('/api/llm/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        base_url: document.getElementById('llm_base_url').value.trim(),
+        api_key: document.getElementById('llm_api_key').value.trim(),
+        model: document.getElementById('llm_model').value.trim(),
+        timeout_s: parseFloat(document.getElementById('llm_timeout_s').value) || 4.0
+      })
+    });
+    var data = await res.json();
+    if (data.ok) {
+      showToast(i18n('settings.llm_test_ok').replace('{output}', data.message), 3500);
+    } else {
+      showToast(i18n('settings.llm_test_failed') + ': ' + (data.message || ''), 4500);
+    }
+  } catch (e) {
+    showToast(i18n('settings.llm_test_failed') + ': ' + e.message, 4500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
 // 绑定控件变化事件，自动保存
 function bindAutoSave() {
   document.getElementById('stt_variant').addEventListener('change', function() {
@@ -791,6 +1120,49 @@ function bindAutoSave() {
   });
   document.getElementById('qwen3_streaming_mode').addEventListener('change', function() {
     saveSetting('qwen3.streaming_mode', this.checked);
+  });
+  document.getElementById('qwen3_language_mode').addEventListener('change', function() {
+    saveSetting('qwen3.language_mode', this.value);
+  });
+  document.getElementById('qwen3_hotwords').addEventListener('change', function() {
+    saveSetting('qwen3.hotwords', parseHotwordsText(this.value));
+  });
+  document.getElementById('pp_itn_enabled').addEventListener('change', function() {
+    saveSetting('postprocess.itn_enabled', this.checked);
+  });
+  document.getElementById('pp_cjk_latin_spacing').addEventListener('change', function() {
+    saveSetting('postprocess.cjk_latin_spacing', this.checked);
+  });
+  document.getElementById('pp_english_casing').addEventListener('change', function() {
+    saveSetting('postprocess.english_casing', this.checked);
+  });
+  document.getElementById('pp_online_casing_dict').addEventListener('change', async function() {
+    await saveSetting('postprocess.online_casing_dict', this.checked);
+    loadCasingDictStatus();
+  });
+  document.getElementById('pp_remove_fillers').addEventListener('change', function() {
+    saveSetting('postprocess.remove_fillers', this.checked);
+  });
+  document.getElementById('pp_replacements').addEventListener('change', function() {
+    saveSetting('postprocess.replacements', parseReplacementsText(this.value));
+  });
+  document.getElementById('llm_enabled').addEventListener('change', function() {
+    saveSetting('llm_polish.enabled', this.checked);
+  });
+  document.getElementById('llm_base_url').addEventListener('change', function() {
+    saveSetting('llm_polish.base_url', this.value.trim());
+  });
+  document.getElementById('llm_api_key').addEventListener('change', function() {
+    saveSetting('llm_polish.api_key', this.value.trim());
+  });
+  document.getElementById('llm_model').addEventListener('change', function() {
+    saveSetting('llm_polish.model', this.value.trim());
+  });
+  document.getElementById('llm_timeout_s').addEventListener('change', function() {
+    var val = parseFloat(this.value);
+    if (!isNaN(val) && val >= 0.5 && val <= 30) {
+      saveSetting('llm_polish.timeout_s', val);
+    }
   });
   document.getElementById('hotkey').addEventListener('change', function() {
     saveSetting(HOTKEY_KEY, this.value);
@@ -1157,6 +1529,7 @@ loadConfig().then(function() {
   bindAutoSave();
   bindModelManagement();
   refreshModelStatus();
+  loadCasingDictStatus();
   initMicCheck();
   checkUpdate();
 });

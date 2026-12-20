@@ -38,6 +38,23 @@ def _request(method: str, host: str, port: int, path: str, body=None):
     return resp.status, data
 
 
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch, tmp_path):
+    """禁掉 SettingsServer.start() 触发的真实 PyPI 与在线词典请求及缓存写入。"""
+    monkeypatch.setattr(
+        "daobidao.updater.fetch_latest_version",
+        lambda timeout=3.0: None,
+    )
+    monkeypatch.setattr(
+        "daobidao.postprocess.casing_dict.fetch_online_casing_terms",
+        lambda timeout=5.0: ({}, []),
+    )
+    monkeypatch.setattr(
+        "daobidao.postprocess.casing_dict.get_casing_cache_path",
+        lambda: tmp_path / "casing_dict.json",
+    )
+
+
 @pytest.fixture
 def autostart_state(monkeypatch):
     state = {"enabled": False}

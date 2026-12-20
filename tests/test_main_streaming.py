@@ -90,8 +90,12 @@ def fake_recorder():
 
 
 @pytest.fixture
-def wi(fake_stt_streaming, fake_recorder, monkeypatch):
+def wi(fake_stt_streaming, fake_recorder, monkeypatch, tmp_path):
     """构造一个 WhisperInput,用 fake stt + fake recorder。"""
+    monkeypatch.setattr(
+        "daobidao.postprocess.casing_dict.get_casing_cache_path",
+        lambda: tmp_path / "casing_dict.json",
+    )
     monkeypatch.setattr(
         "daobidao.__main__.create_stt_engine",
         lambda cfg: fake_stt_streaming,
@@ -547,3 +551,123 @@ def test_recovery_after_cooldown(wi, fake_recorder, monkeypatch):
     assert fake_recorder.start_streaming_calls == 1
     assert wi._mic_offline_during_recording is False
     assert wi._stream_state is not None
+
+
+def test_hot_reload_postprocess_and_stt_configure(wi, fake_stt_streaming):
+    """on_config_changed 应热更新 postprocessor 与 stt.configure。"""
+    wi.on_config_changed(
+        {
+            "qwen3.language_mode": "en",
+            "qwen3.hotwords": ["Kubernetes", "TypeScript"],
+            "postprocess.itn_enabled": False,
+        }
+    )
+    fake_stt_streaming.configure.assert_called_once_with(
+        language_mode="en",
+        hotwords=["Kubernetes", "TypeScript"],
+    )
+    assert wi.postprocessor.config.itn_enabled is False
+    assert wi.postprocessor.config.hotwords == ["Kubernetes", "TypeScript"]
+
+
+def test_streaming_delta_applies_postprocessor_and_spacing(
+    wi, fake_recorder, fake_stt_streaming
+):
+    """流式输出应经过 ITN + 大小写 + 跨边界中英文空格处理。"""
+    seq = iter(
+        [
+            StreamEvent(
+                committed_delta="我在用", pending_text="", is_final=False
+            ),
+            StreamEvent(
+                committed_delta="macos部署", pending_text="", is_final=False
+            ),
+            StreamEvent(
+                committed_delta="一二三", pending_text="", is_final=True
+            ),
+        ]
+    )
+    fake_stt_streaming.stream_step = MagicMock(
+        side_effect=lambda *a, **kw: next(seq)
+    )
+    wi._do_key_press()
+    fake_recorder.push(np.zeros(STREAMING_CHUNK_SAMPLES, dtype=np.float32))
+    fake_recorder.push(np.zeros(STREAMING_CHUNK_SAMPLES, dtype=np.float32))
+    wi._do_key_release()
+    _drain_worker(wi)
+    assert "".join(wi._pasted) == "我在用 macOS 部署 123"
+
+
+def test_offline_process_runs_postprocessor(wi, fake_stt_streaming):
+    fake_stt_streaming.transcribe = MagicMock(return_value="用macos测试一二三")
+    wi._process(b"fake-wav")
+    assert wi._pasted == ["用 macOS 测试 123"]
+
+
+def test_on_config_changed_nested_reset_reloads_all(wi, fake_stt_streaming):
+    """传入完整嵌套 DEFAULT_CONFIG (如 /api/config/reset) 时应热更新并保留叶子 dict。"""
+    import copy
+
+    from daobidao.config_manager import DEFAULT_CONFIG
+
+    wi.on_config_changed(
+        {
+            "qwen3.streaming_mode": False,
+            "qwen3.language_mode": "en",
+            "qwen3.hotwords": ["Kubernetes"],
+            "postprocess.itn_enabled": False,
+            "postprocess.cjk_latin_spacing": False,
+            "postprocess.replacements": {"foo": "bar"},
+        }
+    )
+    assert wi.streaming_mode is False
+    assert wi.postprocessor.config.itn_enabled is False
+    assert wi.postprocessor.config.cjk_latin_spacing is False
+    assert wi.postprocessor.config.replacements == {"foo": "bar"}
+    fake_stt_streaming.configure.reset_mock()
+
+    wi.on_config_changed(copy.deepcopy(DEFAULT_CONFIG))
+
+    assert wi.streaming_mode is True
+    assert wi.postprocessor.config.itn_enabled is True
+    assert wi.postprocessor.config.cjk_latin_spacing is True
+    assert wi.postprocessor.config.replacements == {}
+    fake_stt_streaming.configure.assert_called_once_with(
+        language_mode="mixed",
+        hotwords=[],
+    )
+
+    wi.on_config_changed({"postprocess": {"replacements": {"错词": "正确词"}}})
+    assert wi.postprocessor.config.replacements == {"错词": "正确词"}
+    assert "postprocess.replacements.错词" not in wi.config
+
+
+def test_on_config_changed_reset_reloads_when_device_changes_same_variant(
+    wi, fake_stt_streaming
+):
+    wi.config["qwen3"]["device"] = "cuda"
+    fake_stt_streaming.variant = "0.6B"
+    switches: list[tuple[str, bool]] = []
+    wi._switch_stt_variant = lambda v, force_reload=False: switches.append(
+        (v, force_reload)
+    )
+    wi.on_config_changed({"qwen3": {"variant": "0.6B", "device": "auto"}})
+    assert switches == [("0.6B", True)]
+
+
+def test_stream_step_finalizes_even_when_postprocessor_raises(
+    wi, fake_stt_streaming, fake_recorder
+):
+    fake_stt_streaming.stream_step = MagicMock(
+        return_value=StreamEvent(
+            committed_delta="测试", pending_text="", is_final=True
+        )
+    )
+    wi.postprocessor.process_stream_delta = MagicMock(
+        side_effect=ValueError("boom")
+    )
+    wi._do_key_press()
+    wi._do_key_release()
+    _drain_worker(wi)
+    assert wi._processing is False
+    assert wi._stream_state is None

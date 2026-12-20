@@ -25,6 +25,30 @@ qwen3:
   variant: "0.6B"
   # 流式识别:按住热键说话时边说边出字(28 轮)。关闭则松手后一次性粘贴
   streaming_mode: true
+  # 语种策略: mixed (中英混合推荐) / auto / zh / en
+  language_mode: "mixed"
+  # 推理设备: auto / cpu / cuda / coreml
+  device: "auto"
+  # 自定义热词(用于引导专有名词识别)
+  hotwords: []
+
+# 文本后处理(ITN 数字转换 / 中英空格 / 大小写 / 替换词典)
+postprocess:
+  itn_enabled: true
+  cjk_latin_spacing: true
+  english_casing: true
+  online_casing_dict: true
+  remove_fillers: false
+  replacements: {}
+
+# 可选 AI 智能润色(支持本地 Ollama / OpenAI 兼容 API，非流式模式生效)
+llm_polish:
+  enabled: false
+  base_url: "http://127.0.0.1:11434/v1"
+  api_key: ""
+  model: "qwen3.5:4b"
+  timeout_s: 4.0
+  disable_thinking: true
 
 # 提示音（按平台分别设置路径）
 sound:

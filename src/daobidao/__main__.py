@@ -37,6 +37,7 @@ if sys.platform == "linux":
             os.environ["GI_TYPELIB_PATH"] = _typelib_dir
 
 import atexit
+import inspect
 import queue
 import subprocess
 import threading
@@ -49,6 +50,7 @@ from daobidao.hotkey import HotkeyListener
 from daobidao.i18n import load_locales, set_language, t
 from daobidao.input_method import type_text
 from daobidao.logger import configure_logging, get_logger
+from daobidao.postprocess import CasingDictManager, TextPostProcessor
 from daobidao.recorder import AudioRecorder, MicUnavailableError
 from daobidao.stt.base import (
     STREAMING_CHUNK_SAMPLES,
@@ -57,6 +59,32 @@ from daobidao.stt.base import (
 from daobidao.version import __commit__, __version__
 
 logger = get_logger(__name__)
+
+_CONFIG_SECTIONS = frozenset(
+    {
+        "qwen3",
+        "postprocess",
+        "llm_polish",
+        "sound",
+        "overlay",
+        "tray_status",
+        "ui",
+        "update",
+        "audio",
+    }
+)
+
+
+def _flatten_config_changes(changes: dict) -> dict:
+    """把已知顶层配置节的嵌套 dict 展开一层为 'section.key'，保留叶子 dict。"""
+    flat: dict = {}
+    for k, v in changes.items():
+        if k in _CONFIG_SECTIONS and isinstance(v, dict):
+            for sub_k, sub_v in v.items():
+                flat[f"{k}.{sub_k}"] = sub_v
+        else:
+            flat[k] = v
+    return flat
 
 
 def create_stt_engine(config: dict):
@@ -197,6 +225,13 @@ class WhisperInput:
         # streaming_mode 是否开启;关的话走离线 transcribe()
         qwen3_cfg = config.get("qwen3", {})
         self.streaming_mode = qwen3_cfg.get("streaming_mode", True)
+        # 文本后处理管道(ITN 数字转换 / 中英空格 / 大小写 / 替换词典 / 可选 LLM 润色)
+        self.casing_dict_manager = CasingDictManager()
+        self.postprocessor = TextPostProcessor.from_app_config(
+            config,
+            casing_manager=self.casing_dict_manager,
+        )
+        self._stream_emitted_text: str = ""
         # 一次按键 → 说话 → 松手周期的引擎私有状态
         self._stream_state = None
         # PortAudio 线程回调的 float32 chunk 累积器;凑够 ~2s 再触发 stream_step
@@ -285,7 +320,16 @@ class WhisperInput:
         if self._should_stream():
             # 流式路径:init state,开启流式录音,由 on_chunk 驱动
             try:
-                self._stream_state = self.stt.init_stream_state()
+                init_fn = self.stt.init_stream_state
+                repl_keys = tuple(self.postprocessor.config.replacements.keys())
+                if (
+                    repl_keys
+                    and "replacement_keys"
+                    in inspect.signature(init_fn).parameters
+                ):
+                    self._stream_state = init_fn(replacement_keys=repl_keys)
+                else:
+                    self._stream_state = init_fn()
             except Exception:
                 logger.exception("stream_init_failed")
                 self._stream_state = None
@@ -296,6 +340,7 @@ class WhisperInput:
                     self._show_mic_offline_warning(exc.reason, exc.detail)
                 return
             self._reset_stream_accumulator()
+            self._stream_emitted_text = ""
             try:
                 self.recorder.start_streaming(on_chunk=self._on_stream_chunk)
             except MicUnavailableError as exc:
@@ -502,15 +547,22 @@ class WhisperInput:
             return
 
         if evt.committed_delta:
-            logger.info(
-                "streaming_commit",
-                delta=evt.committed_delta,
-                is_final=evt.is_final,
-            )
             try:
-                type_text(evt.committed_delta)
+                formatted_delta = self.postprocessor.process_stream_delta(
+                    self._stream_emitted_text,
+                    evt.committed_delta,
+                    is_final=evt.is_final,
+                )
+                if formatted_delta:
+                    self._stream_emitted_text += formatted_delta
+                    logger.info(
+                        "streaming_commit",
+                        delta=formatted_delta,
+                        is_final=evt.is_final,
+                    )
+                    type_text(formatted_delta)
             except Exception:
-                logger.exception("streaming_paste_failed")
+                logger.exception("streaming_postprocess_or_paste_failed")
 
         if evt.is_final:
             self._finalize_stream_session()
@@ -519,6 +571,7 @@ class WhisperInput:
         """流式 session 结束:清状态 + 恢复浮窗 ready。"""
         self._stream_state = None
         self._reset_stream_accumulator()
+        self._stream_emitted_text = ""
         self._processing = False
         self._notify_status("ready")
 
@@ -554,7 +607,8 @@ class WhisperInput:
     def _process(self, wav_data: bytes) -> None:
         """处理识别和输入（在后台线程中运行）。"""
         try:
-            text = self.stt.transcribe(wav_data)
+            raw_text = self.stt.transcribe(wav_data)
+            text = self.postprocessor.process(raw_text, allow_llm=True)
             if text:
                 logger.info(
                     "transcription_complete",
@@ -572,10 +626,24 @@ class WhisperInput:
             self._processing = False
             self._notify_status("ready")
 
+    def _apply_config_update(self, key: str, value) -> None:
+        parts = key.split(".")
+        target = self.config
+        for p in parts[:-1]:
+            if p not in target or not isinstance(target[p], dict):
+                target[p] = {}
+            target = target[p]
+        target[parts[-1]] = value
+
     def on_config_changed(self, changes: dict) -> None:
         """设置页面保存后回调，即时更新可热更新的配置。"""
-        if "sound.enabled" in changes:
-            self.sound_enabled = changes["sound.enabled"]
+        flat = _flatten_config_changes(changes)
+        old_device = self.config.get("qwen3", {}).get("device", "auto")
+        for k, v in flat.items():
+            if isinstance(k, str) and "." in k:
+                self._apply_config_update(k, v)
+        if "sound.enabled" in flat:
+            self.sound_enabled = flat["sound.enabled"]
             key = "main.sound_on" if self.sound_enabled else "main.sound_off"
             logger.info(
                 "config_toggle",
@@ -583,8 +651,8 @@ class WhisperInput:
                 enabled=self.sound_enabled,
                 message=t(key),
             )
-        if "overlay.enabled" in changes:
-            self.overlay_enabled = changes["overlay.enabled"]
+        if "overlay.enabled" in flat:
+            self.overlay_enabled = flat["overlay.enabled"]
             key = (
                 "main.overlay_on"
                 if self.overlay_enabled
@@ -596,8 +664,8 @@ class WhisperInput:
                 enabled=self.overlay_enabled,
                 message=t(key),
             )
-        if "tray_status.enabled" in changes:
-            self.tray_status_enabled = changes["tray_status.enabled"]
+        if "tray_status.enabled" in flat:
+            self.tray_status_enabled = flat["tray_status.enabled"]
             key = (
                 "main.tray_on" if self.tray_status_enabled else "main.tray_off"
             )
@@ -607,13 +675,40 @@ class WhisperInput:
                 enabled=self.tray_status_enabled,
                 message=t(key),
             )
-        if "ui.language" in changes:
-            set_language(changes["ui.language"])
-        if "qwen3.variant" in changes:
-            self._switch_stt_variant(changes["qwen3.variant"])
-        if "qwen3.streaming_mode" in changes:
+        if "ui.language" in flat:
+            set_language(flat["ui.language"])
+        if "qwen3.variant" in flat or "qwen3.device" in flat:
+            target_variant = flat.get(
+                "qwen3.variant",
+                self.config.get("qwen3", {}).get("variant", "0.6B"),
+            )
+            device_changed = (
+                "qwen3.device" in flat and flat["qwen3.device"] != old_device
+            )
+            force_reload = "qwen3.device" in flat and (
+                device_changed or "qwen3.variant" not in flat
+            )
+            self._switch_stt_variant(target_variant, force_reload=force_reload)
+        if "qwen3.language_mode" in flat or "qwen3.hotwords" in flat:
+            cfg_fn = getattr(self.stt, "configure", None)
+            if callable(cfg_fn):
+                qw = self.config.get("qwen3", {})
+                cfg_fn(
+                    language_mode=qw.get("language_mode"),
+                    hotwords=qw.get("hotwords"),
+                )
+        if any(
+            k == "qwen3.hotwords"
+            or k.startswith(("postprocess.", "llm_polish."))
+            for k in flat
+        ):
+            self.postprocessor = TextPostProcessor.from_app_config(
+                self.config,
+                casing_manager=self.casing_dict_manager,
+            )
+        if "qwen3.streaming_mode" in flat:
             # 只改标志位,下次按键生效(按住录音中不中断切模式)
-            self.streaming_mode = changes["qwen3.streaming_mode"]
+            self.streaming_mode = flat["qwen3.streaming_mode"]
             key = (
                 "main.streaming_on"
                 if self.streaming_mode
@@ -667,7 +762,16 @@ class WhisperInput:
         """配置的 variant load 失败后,拿 0.6B 再试一次。成功才换 self.stt。"""
         from daobidao.stt.qwen3 import Qwen3ASRSTT
 
+        qw = self.config.get("qwen3", {})
         fallback = Qwen3ASRSTT(variant="0.6B")
+        cfg_fn = getattr(fallback, "configure", None)
+        if callable(cfg_fn):
+            cfg_fn(
+                language_mode=qw.get("language_mode", "mixed"),
+                hotwords=qw.get("hotwords", []),
+            )
+        if "device" in qw:
+            fallback.device = qw["device"]
         try:
             with self.download_manager.loading("0.6B"):
                 fallback.load()
@@ -677,7 +781,14 @@ class WhisperInput:
                 message=t("main.preload_all_failed"),
             )
             return False
-        self.stt = fallback
+        with self._stt_switch_lock:
+            latest_qw = self.config.get("qwen3", {})
+            if callable(cfg_fn):
+                cfg_fn(
+                    language_mode=latest_qw.get("language_mode", "mixed"),
+                    hotwords=latest_qw.get("hotwords", []),
+                )
+            self.stt = fallback
         logger.info(
             "preload_fallback_to_0_6b", message=t("main.preload_fallback")
         )
@@ -692,11 +803,13 @@ class WhisperInput:
         with self._stt_switch_lock:
             return dict(self._stt_switch_state)
 
-    def _switch_stt_variant(self, new_variant: str) -> None:
+    def _switch_stt_variant(
+        self, new_variant: str, *, force_reload: bool = False
+    ) -> None:
         """在后台线程把 STT 切到新 variant,加载完成后原子替换 self.stt。
 
         并发约束:正在切换时再次请求会被忽略(UI 层也会禁用下拉阻止)。
-        相同 variant:立刻返回,不做任何事。
+        相同 variant(且非 force_reload):立刻返回,不做任何事。
         失败:旧 self.stt 保持不变,error 字段由 UI 轮询读到后提示用户。
         """
         current = getattr(self.stt, "variant", None)
@@ -707,7 +820,7 @@ class WhisperInput:
                     target=self._stt_switch_state["target_variant"],
                 )
                 return
-            if current == new_variant:
+            if current == new_variant and not force_reload:
                 return
             self._stt_switch_state.update(
                 switching=True,
@@ -727,22 +840,39 @@ class WhisperInput:
             from daobidao.stt.qwen3 import Qwen3ASRSTT
 
             try:
+                qw = self.config.get("qwen3", {})
                 new_stt = Qwen3ASRSTT(variant=new_variant)
+                cfg_fn = getattr(new_stt, "configure", None)
+                if callable(cfg_fn):
+                    cfg_fn(
+                        language_mode=qw.get("language_mode", "mixed"),
+                        hotwords=qw.get("hotwords", []),
+                    )
+                if "device" in qw:
+                    new_stt.device = qw["device"]
                 with self.download_manager.loading(new_variant):
                     new_stt.load()
-                old_stt = self.stt
-                self.stt = new_stt
-                del old_stt
-                gc.collect()
-                self.download_manager.set_cache_root(
-                    getattr(new_stt, "cache_root", None)
-                )
                 with self._stt_switch_lock:
+                    latest_qw = self.config.get("qwen3", {})
+                    if callable(cfg_fn):
+                        cfg_fn(
+                            language_mode=latest_qw.get(
+                                "language_mode", "mixed"
+                            ),
+                            hotwords=latest_qw.get("hotwords", []),
+                        )
+                    old_stt = self.stt
+                    self.stt = new_stt
                     self._stt_switch_state.update(
                         switching=False,
                         target_variant=None,
                         error=None,
                     )
+                del old_stt
+                gc.collect()
+                self.download_manager.set_cache_root(
+                    getattr(new_stt, "cache_root", None)
+                )
                 logger.info("stt_switch_done", to_variant=new_variant)
             except Exception as exc:
                 logger.exception("stt_switch_failed", to_variant=new_variant)
@@ -996,6 +1126,7 @@ def main():
         port=config.get("settings_port", 51230),
         stt_switch_status_getter=wi.stt_switch_status,
         download_manager=wi.download_manager,
+        casing_dict_manager=wi.casing_dict_manager,
     )
     settings_server.start()
 

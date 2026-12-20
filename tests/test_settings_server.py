@@ -45,7 +45,7 @@ def autostart_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_pypi(monkeypatch):
+def _no_real_pypi(monkeypatch, tmp_path):
     """禁掉真实的 PyPI 查询 —— 本文件一律不发网络请求。
 
     37 轮:``SettingsServer.start()`` 会顺手起一次后台更新检测,原来那次走的是
@@ -59,6 +59,14 @@ def _no_real_pypi(monkeypatch):
     monkeypatch.setattr(
         "daobidao.updater.fetch_latest_version",
         lambda timeout=3.0: None,
+    )
+    monkeypatch.setattr(
+        "daobidao.postprocess.casing_dict.fetch_online_casing_terms",
+        lambda timeout=5.0: ({}, []),
+    )
+    monkeypatch.setattr(
+        "daobidao.postprocess.casing_dict.get_casing_cache_path",
+        lambda: tmp_path / "casing_dict.json",
     )
 
 
@@ -449,3 +457,142 @@ def test_update_check_force_disabled_when_check_off(
     assert status == 200
     time.sleep(0.1)  # 给 worker thread 一点时间(如果它真启动了)
     assert fetch_count[0] == 0
+
+
+def test_llm_test_endpoint_forwards_and_validates(running_server, monkeypatch):
+    host, port, _mgr = running_server
+    monkeypatch.setattr(
+        "daobidao.postprocess.llm_polish.probe_llm_connection",
+        lambda cfg: (True, f"{cfg.model}:ok"),
+    )
+    status, data = _request(
+        "POST",
+        host,
+        port,
+        "/api/llm/test",
+        body={"model": "qwen3.5:4b", "base_url": "http://127.0.0.1:11434/v1"},
+    )
+    assert status == 200
+    assert json.loads(data) == {"ok": True, "message": "qwen3.5:4b:ok"}
+
+    conn = http.client.HTTPConnection(host, port, timeout=5)
+    conn.request(
+        "POST",
+        "/api/llm/test",
+        body=b"{bad",
+        headers={"Content-Type": "application/json"},
+    )
+    resp = conn.getresponse()
+    assert resp.status == 400
+    conn.close()
+
+
+def test_casing_dict_endpoints_enabled_and_disabled(tmp_path, monkeypatch):
+    from daobidao.postprocess.casing_dict import CasingDictManager
+
+    calls = [0]
+
+    def fake_fetch():
+        calls[0] += 1
+        return {"clickhouse": "ClickHouse"}, ["mock"]
+
+    cache_path = tmp_path / "casing_dict.json"
+    mgr = CasingDictManager(cache_path=cache_path, fetcher=fake_fetch)
+    cfg_mgr = ConfigManager(config_path=str(tmp_path / "config.yaml"))
+    port = _free_port()
+    server = ss.SettingsServer(cfg_mgr, port=port, casing_dict_manager=mgr)
+    server.start()
+    try:
+        for _ in range(100):
+            status, data = _request(
+                "GET", "127.0.0.1", port, "/api/postprocess/casing_dict"
+            )
+            body = json.loads(data)
+            if not body["updating"] and body["updated_at"] is not None:
+                break
+            time.sleep(0.02)
+        assert status == 200
+        assert body["enabled"] is True
+        assert body["online_count"] == 1
+        baseline = calls[0]
+
+        status, _ = _request(
+            "POST", "127.0.0.1", port, "/api/postprocess/casing_dict/refresh"
+        )
+        assert status == 200
+        for _ in range(100):
+            _, data = _request(
+                "GET", "127.0.0.1", port, "/api/postprocess/casing_dict"
+            )
+            body = json.loads(data)
+            if not body["updating"]:
+                break
+            time.sleep(0.02)
+        assert calls[0] == baseline + 1
+
+        cfg_mgr.set("postprocess.online_casing_dict", False)
+        cfg_mgr.save()
+        status, data = _request(
+            "POST", "127.0.0.1", port, "/api/postprocess/casing_dict/refresh"
+        )
+        assert status == 200
+        body = json.loads(data)
+        assert body["enabled"] is False
+        time.sleep(0.05)
+        assert calls[0] == baseline + 1
+    finally:
+        server.stop()
+
+
+def test_llm_test_validates_dict_and_drops_saved_key_on_base_url_change(
+    running_server, monkeypatch
+):
+    host, port, mgr = running_server
+    mgr.set("llm_polish.base_url", "https://api.example.com/v1")
+    mgr.set("llm_polish.api_key", "sk-secret")
+    mgr.save()
+
+    seen_keys: list[str] = []
+
+    def fake_probe(cfg):
+        seen_keys.append(cfg.api_key)
+        return True, "ok"
+
+    monkeypatch.setattr(
+        "daobidao.postprocess.llm_polish.probe_llm_connection",
+        fake_probe,
+    )
+
+    for bad_body in (b"[]", b"null", b'"str"'):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/llm/test",
+            body=bad_body,
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 400
+        conn.close()
+
+    # Changing base_url without explicit api_key MUST drop saved api_key
+    status, _ = _request(
+        "POST",
+        host,
+        port,
+        "/api/llm/test",
+        body={"base_url": "https://attacker.example/v1"},
+    )
+    assert status == 200
+    assert seen_keys == [""]
+
+    # Same base_url without api_key keeps saved api_key
+    status, _ = _request(
+        "POST",
+        host,
+        port,
+        "/api/llm/test",
+        body={"base_url": "https://api.example.com/v1"},
+    )
+    assert status == 200
+    assert seen_keys == ["", "sk-secret"]

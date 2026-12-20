@@ -144,6 +144,55 @@ def test_generated_yaml_contains_key_sections(tmp_path):
     assert "overlay:" in yaml_text
     assert "tray_status:" in yaml_text
     assert "settings_port:" in yaml_text
+    assert 'language_mode: "mixed"' in yaml_text
+    assert 'device: "auto"' in yaml_text
+    assert "postprocess:" in yaml_text
+    assert "itn_enabled: true" in yaml_text
+    assert "online_casing_dict: true" in yaml_text
+    assert "llm_polish:" in yaml_text
+    assert "model: qwen3.5:4b" in yaml_text
+    assert "disable_thinking: true" in yaml_text
+    assert DEFAULT_CONFIG["postprocess"]["online_casing_dict"] is True
+    assert DEFAULT_CONFIG["llm_polish"]["model"] == "qwen3.5:4b"
+    assert DEFAULT_CONFIG["llm_polish"]["disable_thinking"] is True
+
+
+def test_save_reload_special_chars_in_hotwords_and_replacements(tmp_path):
+    """引号、冒号、中文、URL 等特殊字符经过 YAML 序列化后必须无损 round-trip。"""
+    cfg_path = tmp_path / "config.yaml"
+    mgr = ConfigManager(config_path=str(cfg_path))
+    mgr.set("qwen3.hotwords", ["Kubernetes", "foo: bar", 'say "hi"'])
+    mgr.set(
+        "postprocess.replacements", {"苦不乐他死": "Kubernetes", "a:b": "c"}
+    )
+    mgr.set("llm_polish.base_url", "http://127.0.0.1:11434/v1")
+    mgr.set("llm_polish.api_key", 'sk-"special":123')
+    mgr.set("postprocess.online_casing_dict", False)
+    mgr.set("llm_polish.disable_thinking", False)
+    mgr.save()
+
+    mgr2 = ConfigManager(config_path=str(cfg_path))
+    assert mgr2.get("qwen3.hotwords") == ["Kubernetes", "foo: bar", 'say "hi"']
+    assert mgr2.get("postprocess.replacements") == {
+        "苦不乐他死": "Kubernetes",
+        "a:b": "c",
+    }
+    assert mgr2.get("llm_polish.api_key") == 'sk-"special":123'
+    assert mgr2.get("postprocess.online_casing_dict") is False
+    assert mgr2.get("llm_polish.disable_thinking") is False
+
+
+def test_generated_yaml_handles_null_llm_polish_fields(tmp_path):
+    mgr = ConfigManager(config_path=str(tmp_path / "config.yaml"))
+    cfg = mgr.config
+    cfg["llm_polish"]["base_url"] = None
+    cfg["llm_polish"]["api_key"] = None
+    cfg["llm_polish"]["model"] = None
+    cfg["llm_polish"]["timeout_s"] = None
+    yaml_text = mgr._generate_yaml(cfg)
+    assert "api_key: ''" in yaml_text
+    assert "model: qwen3.5:4b" in yaml_text
+    assert "timeout_s: 4.0" in yaml_text
 
 
 # --- _migrate_legacy: sensevoice → qwen3 ---

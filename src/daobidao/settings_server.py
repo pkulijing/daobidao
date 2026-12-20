@@ -1,5 +1,6 @@
 """设置页面 Web 服务 - 提供浏览器设置界面和 REST API。"""
 
+import copy
 import json
 import os
 import signal
@@ -146,6 +147,8 @@ class _SettingsHandler(BaseHTTPRequestHandler):
             self._handle_stt_switch_status()
         elif self.path == "/api/models/status":
             self._handle_models_status()
+        elif self.path == "/api/postprocess/casing_dict":
+            self._handle_casing_dict_status()
         elif self.path == "/api/pid":
             # 单实例检测专用:新启动的实例用这个端点验证占了
             # settings_port 的进程"是不是我们自己的 daobidao",再决定是否
@@ -175,6 +178,10 @@ class _SettingsHandler(BaseHTTPRequestHandler):
             self._handle_models_download()
         elif self.path == "/api/models/cancel":
             self._handle_models_cancel()
+        elif self.path == "/api/postprocess/casing_dict/refresh":
+            self._handle_casing_dict_refresh()
+        elif self.path == "/api/llm/test":
+            self._handle_llm_test()
         else:
             self.send_error(404)
 
@@ -205,10 +212,10 @@ class _SettingsHandler(BaseHTTPRequestHandler):
         config_mgr: ConfigManager = self.server.config_manager
         on_config_changed = self.server.on_config_changed
 
-        config_mgr.save(DEFAULT_CONFIG.copy())
+        config_mgr.save(copy.deepcopy(DEFAULT_CONFIG))
 
         if on_config_changed:
-            on_config_changed(DEFAULT_CONFIG)
+            on_config_changed(copy.deepcopy(DEFAULT_CONFIG))
 
         self._send_json({"ok": True})
 
@@ -300,6 +307,62 @@ class _SettingsHandler(BaseHTTPRequestHandler):
     def _handle_update_apply(self) -> None:
         ok, output = apply_upgrade()
         self._send_json({"ok": ok, "output": output})
+
+    def _handle_casing_dict_status(self) -> None:
+        mgr = self.server.casing_dict_manager
+        config_mgr: ConfigManager = self.server.config_manager
+        pp_cfg = config_mgr.config.get("postprocess") or {}
+        enabled = bool(pp_cfg.get("online_casing_dict", True))
+        if enabled:
+            mgr.trigger_if_stale()
+        snap = mgr.snapshot()
+        snap["enabled"] = enabled
+        self._send_json(snap)
+
+    def _handle_casing_dict_refresh(self) -> None:
+        mgr = self.server.casing_dict_manager
+        config_mgr: ConfigManager = self.server.config_manager
+        pp_cfg = config_mgr.config.get("postprocess") or {}
+        enabled = bool(pp_cfg.get("online_casing_dict", True))
+        if enabled:
+            mgr.trigger_async()
+        snap = mgr.snapshot()
+        snap["enabled"] = enabled
+        self._send_json(snap)
+
+    def _handle_llm_test(self) -> None:
+        """测试 AI 智能润色 API 连接(支持未保存的表单草稿覆盖配置)。"""
+        from daobidao.postprocess.llm_polish import (
+            LLMPolishConfig,
+            probe_llm_connection,
+        )
+
+        raw_body = self._read_body()
+        override: dict = {}
+        if raw_body:
+            try:
+                override = json.loads(raw_body)
+            except (json.JSONDecodeError, ValueError):
+                self._send_json({"error": t("server.invalid_json")}, 400)
+                return
+            if not isinstance(override, dict):
+                self._send_json({"error": t("server.invalid_json")}, 400)
+                return
+
+        config_mgr: ConfigManager = self.server.config_manager
+        base_cfg = dict(config_mgr.config.get("llm_polish") or {})
+        saved_url = str(base_cfg.get("base_url") or "").strip().rstrip("/")
+        req_url = override.get("base_url")
+        if (
+            req_url is not None
+            and str(req_url).strip().rstrip("/") != saved_url
+            and ("api_key" not in override or override["api_key"] is None)
+        ):
+            base_cfg["api_key"] = ""
+        base_cfg.update({k: v for k, v in override.items() if v is not None})
+        cfg = LLMPolishConfig.from_dict(base_cfg)
+        ok, message = probe_llm_connection(cfg)
+        self._send_json({"ok": ok, "message": message})
 
     def _handle_stt_switch_status(self) -> None:
         """返回当前 STT 热切换状态。
@@ -436,11 +499,17 @@ class SettingsServer:
         port: int = 51230,
         stt_switch_status_getter=None,
         download_manager=None,
+        casing_dict_manager=None,
     ):
         self._config_manager = config_manager
         self._on_config_changed = on_config_changed
         self._stt_switch_status_getter = stt_switch_status_getter
         self._download_manager = download_manager
+        if casing_dict_manager is None:
+            from daobidao.postprocess.casing_dict import CasingDictManager
+
+            casing_dict_manager = CasingDictManager()
+        self._casing_dict_manager = casing_dict_manager
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._port: int = port
@@ -456,6 +525,7 @@ class SettingsServer:
         self._server.update_checker = self._update_checker
         self._server.stt_switch_status_getter = self._stt_switch_status_getter
         self._server.download_manager = self._download_manager
+        self._server.casing_dict_manager = self._casing_dict_manager
 
         self._thread = threading.Thread(
             target=self._server.serve_forever,
@@ -471,6 +541,9 @@ class SettingsServer:
         update_cfg = self._config_manager.config.get("update") or {}
         if update_cfg.get("check_enabled", True):
             self._update_checker.trigger_async()
+        pp_cfg = self._config_manager.config.get("postprocess") or {}
+        if pp_cfg.get("online_casing_dict", True):
+            self._casing_dict_manager.trigger_if_stale()
         return self._port
 
     @property

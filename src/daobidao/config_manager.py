@@ -34,6 +34,25 @@ DEFAULT_CONFIG = {
     "qwen3": {
         "variant": "0.6B",  # "0.6B" (快) 或 "1.7B" (更准)
         "streaming_mode": True,  # 28 轮:按住说话时边说边出字
+        "language_mode": "mixed",  # "mixed" | "auto" | "zh" | "en"
+        "device": "auto",  # "auto" | "cpu" | "cuda" | "coreml"
+        "hotwords": [],  # 自定义热词列表
+    },
+    "postprocess": {
+        "itn_enabled": True,  # 中文数字转阿拉伯数字 (一二三 -> 123)
+        "cjk_latin_spacing": True,  # 中英文/数字间自动加空格
+        "english_casing": True,  # 常见技术词/品牌大小写规范化
+        "online_casing_dict": True,  # 后台定期同步开源技术词表
+        "remove_fillers": False,  # 口语语气词/口吃清理(可选)
+        "replacements": {},  # 自定义替换词典: {错词: 正确词}
+    },
+    "llm_polish": {
+        "enabled": False,  # 可选 AI 智能润色(非流式模式生效)
+        "base_url": "http://127.0.0.1:11434/v1",
+        "api_key": "",
+        "model": "qwen3.5:4b",
+        "timeout_s": 4.0,
+        "disable_thinking": True,  # 自动抑制思考模型推理链输出
     },
     "sound": {
         "enabled": True,
@@ -301,6 +320,87 @@ class ConfigManager:
         streaming = "true" if qw.get("streaming_mode", True) else "false"
         lines.append("  # 流式识别:按住热键说话时边说边出字(28 轮)")
         lines.append(f"  streaming_mode: {streaming}")
+        lang_mode = qw.get("language_mode", "mixed")
+        lines.append("  # 语种策略: mixed (中英混合推荐) / auto / zh / en")
+        lines.append(f'  language_mode: "{lang_mode}"')
+        device = qw.get("device", "auto")
+        lines.append("  # 推理设备: auto / cpu / cuda / coreml")
+        lines.append(f'  device: "{device}"')
+        hotwords = qw.get("hotwords") or []
+        lines.append("  # 自定义热词(用于引导专有名词识别)")
+        if hotwords:
+            hw_yaml = yaml.safe_dump(
+                {"hotwords": list(hotwords)},
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+            ).strip()
+            lines.extend(f"  {hw_line}" for hw_line in hw_yaml.splitlines())
+        else:
+            lines.append("  hotwords: []")
+        lines.append("")
+
+        lines.append(
+            "# 文本后处理(ITN 数字转换 / 中英空格 / 大小写 / 替换词典)"
+        )
+        lines.append("postprocess:")
+        pp = config.get("postprocess", {})
+        for key, default in (
+            ("itn_enabled", True),
+            ("cjk_latin_spacing", True),
+            ("english_casing", True),
+            ("online_casing_dict", True),
+            ("remove_fillers", False),
+        ):
+            val = "true" if pp.get(key, default) else "false"
+            lines.append(f"  {key}: {val}")
+        repl = pp.get("replacements") or {}
+        if repl:
+            repl_yaml = yaml.safe_dump(
+                {"replacements": dict(repl)},
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+            ).strip()
+            lines.extend(f"  {r_line}" for r_line in repl_yaml.splitlines())
+        else:
+            lines.append("  replacements: {}")
+        lines.append("")
+
+        lines.append("# 可选 AI 智能润色(支持本地 Ollama / OpenAI 兼容 API)")
+        lines.append("llm_polish:")
+        llm = config.get("llm_polish", {})
+        llm_enabled = "true" if llm.get("enabled", False) else "false"
+        lines.append(f"  enabled: {llm_enabled}")
+        raw_timeout = llm.get("timeout_s", 4.0)
+        try:
+            llm_timeout = float(raw_timeout)
+        except (TypeError, ValueError):
+            llm_timeout = 4.0
+        if not (
+            llm_timeout == llm_timeout and abs(llm_timeout) != float("inf")
+        ):
+            llm_timeout = 4.0
+        raw_base_url = llm.get("base_url")
+        raw_api_key = llm.get("api_key")
+        raw_model = llm.get("model")
+        llm_dumped = yaml.safe_dump(
+            {
+                "base_url": (
+                    "http://127.0.0.1:11434/v1"
+                    if raw_base_url is None
+                    else str(raw_base_url)
+                ),
+                "api_key": "" if raw_api_key is None else str(raw_api_key),
+                "model": "qwen3.5:4b" if raw_model is None else str(raw_model),
+                "timeout_s": llm_timeout,
+                "disable_thinking": bool(llm.get("disable_thinking", True)),
+            },
+            allow_unicode=True,
+            default_flow_style=False,
+            sort_keys=False,
+        ).strip()
+        lines.extend(f"  {l_line}" for l_line in llm_dumped.splitlines())
         lines.append("")
 
         lines.append("# 提示音（按平台分别设置路径）")
