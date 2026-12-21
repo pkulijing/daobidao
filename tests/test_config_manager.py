@@ -353,6 +353,28 @@ def test_save_creates_parent_directory(tmp_path):
     assert nested.is_file()
 
 
+def test_config_manager_atomic_save_and_cas_helpers(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    mgr = ConfigManager(config_path=str(cfg_path))
+
+    loaded = mgr.load_copy()
+    loaded["engine"] = "mutated"
+    assert mgr.get("engine") == "qwen3"
+
+    mgr.update_and_save({"engine": "cloud", "cloud.model": "m1"})
+    assert mgr.get("engine") == "cloud"
+    assert mgr.get("cloud.model") == "m1"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    assert mgr.compare_and_set_and_save("engine", "wrong", "qwen3") is False
+    assert mgr.get("engine") == "cloud"
+
+    assert mgr.compare_and_set_and_save("engine", "cloud", "qwen3") is True
+    assert mgr.get("engine") == "qwen3"
+    assert ConfigManager(config_path=str(cfg_path)).get("engine") == "qwen3"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
 @pytest.fixture
 def isolated_config(tmp_path: Path) -> ConfigManager:
     """用 tmp_path 隔离的 ConfigManager,供其他测试模块复用。"""

@@ -14,6 +14,7 @@
 
 import argparse
 import contextlib
+import copy
 import os
 import signal
 import sys
@@ -751,12 +752,7 @@ class WhisperInput:
 
         engine_changed = "engine" in flat and target_engine != old_engine
         if engine_changed:
-            self._switch_stt_engine(
-                target_engine,
-                pending_flat=flat,
-                cloud_snapshot=cloud_cfg,
-                qw_snapshot=qw_cfg,
-            )
+            self._switch_stt_engine(target_engine, pending_flat=flat)
         elif old_engine == "cloud":
             self._apply_active_stt_configure(
                 active_stt, "cloud", flat, cloud_cfg, qw_cfg
@@ -852,10 +848,10 @@ class WhisperInput:
             if configured == "0.6B" or not self._fallback_to_0_6b():
                 self._notify_status("ready")
                 return False
-
-        self.download_manager.set_cache_root(
-            getattr(local_stt, "cache_root", None)
-        )
+        else:
+            self.download_manager.set_cache_root(
+                getattr(local_stt, "cache_root", None)
+            )
         self._notify_status("ready")
         return True
 
@@ -889,6 +885,9 @@ class WhisperInput:
                 message=t("main.preload_all_failed"),
             )
             return False
+        self.download_manager.set_cache_root(
+            getattr(fallback, "cache_root", None)
+        )
         with self._stt_switch_lock:
             if (
                 self._current_engine() == "cloud"
@@ -921,8 +920,6 @@ class WhisperInput:
         new_engine: str,
         *,
         pending_flat: dict | None = None,
-        cloud_snapshot: dict | None = None,
-        qw_snapshot: dict | None = None,
     ) -> None:
         """在后台线程切换 STT 引擎(qwen3 <-> cloud),完成后原子替换 self.stt。"""
         configure_now = None
@@ -945,12 +942,8 @@ class WhisperInput:
                     configure_now = (
                         self.stt,
                         current_engine,
-                        cloud_snapshot
-                        if cloud_snapshot is not None
-                        else dict(self.config.get("cloud", {}) or {}),
-                        qw_snapshot
-                        if qw_snapshot is not None
-                        else dict(self.config.get("qwen3", {}) or {}),
+                        dict(self.config.get("cloud", {}) or {}),
+                        dict(self.config.get("qwen3", {}) or {}),
                     )
                 else:
                     return
@@ -1057,13 +1050,21 @@ class WhisperInput:
                     gc.collect()
                 else:
                     create_stt_engine({**self.config, "engine": new_engine})
-                    return
+                    raise ValueError(f"unsupported engine: {new_engine}")
 
                 logger.info("stt_engine_switch_done", to_engine=new_engine)
             except Exception as exc:
                 logger.exception(
                     "stt_engine_switch_failed", to_engine=new_engine
                 )
+                # 先完成持久化回滚再置 switching=False，避免前端 loadConfig()
+                # 或 409 重试穿过锁窗看到尚未回滚的失败引擎。
+                cb = self._on_engine_rollback
+                if callable(cb):
+                    try:
+                        cb(new_engine, rollback_engine)
+                    except Exception:
+                        logger.exception("engine_rollback_callback_failed")
                 with self._stt_switch_lock:
                     self._pending_engine = None
                     self.config["engine"] = rollback_engine
@@ -1072,12 +1073,6 @@ class WhisperInput:
                         target_variant=None,
                         error=str(exc),
                     )
-                cb = self._on_engine_rollback
-                if callable(cb):
-                    try:
-                        cb(new_engine, rollback_engine)
-                    except Exception:
-                        logger.exception("engine_rollback_callback_failed")
 
         threading.Thread(target=_worker, name="stt-switch", daemon=True).start()
 
@@ -1391,15 +1386,13 @@ def main():
             )
             sys.exit(1)
 
-    # 创建主控制器
-    wi = WhisperInput(config)
-
-    def _rollback_engine(failed_engine: str, prev_engine: str) -> None:
-        if config_mgr.get("engine") == failed_engine:
-            config_mgr.set("engine", prev_engine)
-            config_mgr.save()
-
-    wi.set_engine_rollback_callback(_rollback_engine)
+    # 创建主控制器（深拷贝解耦 wi.config 与 config_mgr._config 引用）
+    wi = WhisperInput(copy.deepcopy(config))
+    wi.set_engine_rollback_callback(
+        lambda failed, prev: config_mgr.compare_and_set_and_save(
+            "engine", failed, prev
+        )
+    )
     wi.start_worker()
 
     # 启动设置服务器

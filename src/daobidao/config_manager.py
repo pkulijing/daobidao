@@ -1,8 +1,11 @@
 """配置管理器 - 统一管理配置文件的读取、写入和路径解析。"""
 
+import contextlib
 import copy
 import os
 import shutil
+import tempfile
+import threading
 from importlib.resources import as_file, files
 from pathlib import Path
 
@@ -173,6 +176,7 @@ class ConfigManager:
     """
 
     def __init__(self, config_path: str | None = None):
+        self._lock = threading.RLock()
         self._path = self._resolve_path(config_path)
         self._config: dict = {}
         self._file_config: dict = {}
@@ -216,59 +220,103 @@ class ConfigManager:
         —— 例如 ``log_level`` 默认值就是 "INFO",于是"没设"和"显式设成 INFO"
         长得一模一样。要区分二者只能看文件本身。
         """
-        return copy.deepcopy(self._file_config)
+        with self._lock:
+            return copy.deepcopy(self._file_config)
 
     def load(self) -> dict:
         """加载配置文件，合并默认值。"""
-        if os.path.exists(self._path):
-            with open(self._path, encoding="utf-8") as f:
-                file_config = yaml.safe_load(f) or {}
-        else:
-            file_config = {}
+        with self._lock:
+            if os.path.exists(self._path):
+                with open(self._path, encoding="utf-8") as f:
+                    file_config = yaml.safe_load(f) or {}
+            else:
+                file_config = {}
 
-        self._file_config = file_config
+            self._file_config = file_config
 
-        migrated, changed = _migrate_legacy(file_config)
-        self._config = _deep_merge(DEFAULT_CONFIG, migrated)
+            migrated, changed = _migrate_legacy(file_config)
+            self._config = _deep_merge(DEFAULT_CONFIG, migrated)
 
-        # 自动持久化迁移结果,这样老用户无感知升级到 Qwen3-ASR
-        if changed and os.path.exists(self._path):
-            self.save()
+            # 自动持久化迁移结果,这样老用户无感知升级到 Qwen3-ASR
+            if changed and os.path.exists(self._path):
+                self.save()
 
-        return self._config
+            return self._config
+
+    def load_copy(self) -> dict:
+        """线程安全地重新加载磁盘配置并返回独立深拷贝。"""
+        with self._lock:
+            return copy.deepcopy(self.load())
 
     def save(self, config: dict | None = None) -> None:
-        """保存配置到文件。"""
-        if config is not None:
-            self._config = config
+        """原子保存配置到文件（同目录临时文件 + ``os.replace``）。"""
+        with self._lock:
+            if config is not None:
+                self._config = config
 
-        os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            parent_dir = os.path.dirname(self._path) or "."
+            os.makedirs(parent_dir, exist_ok=True)
 
-        # 生成带注释的 YAML
-        content = self._generate_yaml(self._config)
-        with open(self._path, "w", encoding="utf-8") as f:
-            f.write(content)
+            # 生成带注释的 YAML 并通过同目录临时文件原子替换
+            content = self._generate_yaml(self._config)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=parent_dir,
+                    prefix=".config.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = f.name
+                    f.write(content)
+                    f.flush()
+                os.replace(tmp_path, self._path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
 
     def get(self, key: str, default=None):
         """获取配置值，支持点号分隔的路径如 'qwen3.variant'。"""
-        keys = key.split(".")
-        value = self._config
-        for k in keys:
-            if isinstance(value, dict) and k in value:
-                value = value[k]
-            else:
-                return default
-        return value
+        with self._lock:
+            keys = key.split(".")
+            value = self._config
+            for k in keys:
+                if isinstance(value, dict) and k in value:
+                    value = value[k]
+                else:
+                    return default
+            return value
 
     def set(self, key: str, value) -> None:
         """设置配置值，支持点号分隔的路径。"""
-        keys = key.split(".")
-        target = self._config
-        for k in keys[:-1]:
-            if k not in target or not isinstance(target[k], dict):
-                target[k] = {}
-            target = target[k]
-        target[keys[-1]] = value
+        with self._lock:
+            keys = key.split(".")
+            target = self._config
+            for k in keys[:-1]:
+                if k not in target or not isinstance(target[k], dict):
+                    target[k] = {}
+                target = target[k]
+            target[keys[-1]] = value
+
+    def update_and_save(self, items: dict) -> None:
+        """在同一把锁内批量写入键值并原子保存。"""
+        with self._lock:
+            for key, value in items.items():
+                self.set(key, value)
+            self.save()
+
+    def compare_and_set_and_save(self, key: str, expected, value) -> bool:
+        """仅当当前值等于 ``expected`` 时更新并原子保存。"""
+        with self._lock:
+            if self.get(key) != expected:
+                return False
+            self.set(key, value)
+            self.save()
+            return True
 
     @staticmethod
     def _generate_yaml(config: dict) -> str:

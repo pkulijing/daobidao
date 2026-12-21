@@ -722,7 +722,7 @@
     <button class="btn btn-danger" onclick="quitApp()" data-i18n="settings.quit">退出程序</button>
     <button class="btn btn-secondary" onclick="restartApp()" data-i18n="settings.restart">重启程序</button>
     <div style="flex:1"></div>
-    <button class="btn btn-secondary" onclick="resetConfig()" data-i18n="settings.reset">
+    <button class="btn btn-secondary" id="reset_config_btn" onclick="resetConfig()" data-i18n="settings.reset">
       恢复默认设置
     </button>
   </div>
@@ -924,8 +924,11 @@ async function saveAutostart(enabled) {
 }
 
 async function resetConfig() {
+  if (_engineSwitching) return;
   if (!confirm(i18n('settings.confirm_reset'))) return;
   var prevEngine = _currentEngine;
+  _engineSwitching = true;
+  _setEngineControlsDisabled(true);
   try {
     var res = await fetch('/api/config/reset', {method: 'POST'});
     if (res.status === 409) {
@@ -942,11 +945,18 @@ async function resetConfig() {
       loadCasingDictStatus();
       if (prevEngine === 'cloud') {
         pollSttSwitchStatus(undefined, prevEngine);
+      } else {
+        _engineSwitching = false;
+        _setEngineControlsDisabled(false);
       }
     } else {
+      _engineSwitching = false;
+      _setEngineControlsDisabled(false);
       showToast(i18n('settings.reset_failed'), 3000);
     }
   } catch (e) {
+    _engineSwitching = false;
+    _setEngineControlsDisabled(false);
     showToast(i18n('settings.reset_failed') + ': ' + e.message, 3000);
   }
 }
@@ -1063,6 +1073,11 @@ async function openLogDir() {
 
 var _currentEngine = 'qwen3';
 var _engineSwitching = false;
+var _sttPollTimer = null;
+var _sttPollToken = 0;
+var _sttPolling = false;
+var _sttPollDoneMsg = undefined;
+var _sttPollFallbackEngine = undefined;
 
 function _applyEngineUI(engine) {
   _currentEngine = engine === 'cloud' ? 'cloud' : 'qwen3';
@@ -1093,7 +1108,8 @@ function _setEngineControlsDisabled(disabled) {
     'cloud_model',
     'cloud_timeout_s',
     'qwen3_language_mode',
-    'qwen3_hotwords'
+    'qwen3_hotwords',
+    'reset_config_btn'
   ].forEach(function(id) {
     var el = document.getElementById(id);
     if (el) el.disabled = disabled;
@@ -1110,29 +1126,49 @@ async function syncSttSwitchStatusOnLoad() {
   } catch (_) {}
 }
 
-async function pollSttSwitchStatus(doneMessage, fallbackEngine) {
+function pollSttSwitchStatus(doneMessage, fallbackEngine) {
+  if (doneMessage !== undefined) {
+    _sttPollDoneMsg = doneMessage;
+  }
+  if (fallbackEngine !== undefined) {
+    _sttPollFallbackEngine = fallbackEngine;
+  }
   _engineSwitching = true;
   _setEngineControlsDisabled(true);
+  if (_sttPolling) {
+    return;
+  }
+  _sttPolling = true;
+  var myToken = ++_sttPollToken;
   showToast(i18n('settings.stt_switching'), 2000);
   var poll = async function() {
+    if (myToken !== _sttPollToken) return;
+    _sttPollTimer = null;
     try {
       var res = await fetch('/api/stt/switch_status');
+      if (myToken !== _sttPollToken) return;
       var data = await res.json();
+      if (myToken !== _sttPollToken) return;
       if (data.switching) {
-        setTimeout(poll, 500);
+        _sttPollTimer = setTimeout(poll, 500);
         return;
       }
+      var finalDoneMsg = _sttPollDoneMsg;
+      var finalFallback = _sttPollFallbackEngine;
+      _sttPollDoneMsg = undefined;
+      _sttPollFallbackEngine = undefined;
+      _sttPolling = false;
       _engineSwitching = false;
       _setEngineControlsDisabled(false);
       if (data.error) {
         showToast(i18n('settings.stt_switch_failed') + ': ' + data.error, 5000);
-        if (fallbackEngine) {
-          _applyEngineUI(fallbackEngine);
+        if (finalFallback) {
+          _applyEngineUI(finalFallback);
         }
         await loadConfig();
       } else {
         showToast(
-          doneMessage
+          finalDoneMsg
             || i18n('settings.stt_switch_done').replace(
               '{variant}',
               document.getElementById('stt_variant').value
@@ -1144,12 +1180,16 @@ async function pollSttSwitchStatus(doneMessage, fallbackEngine) {
         }
       }
     } catch (_) {
+      if (myToken !== _sttPollToken) return;
+      _sttPollDoneMsg = undefined;
+      _sttPollFallbackEngine = undefined;
+      _sttPolling = false;
       _engineSwitching = false;
       _setEngineControlsDisabled(false);
       showToast(i18n('settings.stt_switch_failed'), 3000);
     }
   };
-  setTimeout(poll, 500);
+  _sttPollTimer = setTimeout(poll, 500);
 }
 
 async function switchEngine(targetEngine) {
@@ -1186,6 +1226,8 @@ async function switchEngine(targetEngine) {
       document.getElementById('stt_variant').value
     );
   }
+  _engineSwitching = true;
+  _setEngineControlsDisabled(true);
   try {
     var res = await fetch('/api/config', {
       method: 'POST',
@@ -1198,12 +1240,16 @@ async function switchEngine(targetEngine) {
       return;
     }
     if (!res.ok) {
+      _engineSwitching = false;
+      _setEngineControlsDisabled(false);
       showToast(i18n('settings.save_failed'), 3000);
       return;
     }
     _applyEngineUI(targetEngine);
     pollSttSwitchStatus(doneMsg, prevEngine);
   } catch (e) {
+    _engineSwitching = false;
+    _setEngineControlsDisabled(false);
     showToast(i18n('settings.save_failed') + ': ' + e.message, 3000);
   }
 }
@@ -1822,11 +1868,11 @@ function toggleMicRecord() {
 
 // 页面加载时初始化
 applyLocale(currentLang);
-loadConfig().then(function() {
+loadConfig().then(async function() {
+  await syncSttSwitchStatusOnLoad();
   bindAutoSave();
   bindModelManagement();
   refreshModelStatus();
-  syncSttSwitchStatusOnLoad();
   loadCasingDictStatus();
   initMicCheck();
   checkUpdate();

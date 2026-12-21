@@ -135,8 +135,7 @@ class _SettingsHandler(BaseHTTPRequestHandler):
             self._send_html(_get_settings_html())
         elif self.path == "/api/config":
             config_mgr: ConfigManager = self.server.config_manager
-            config_mgr.load()
-            self._send_json(config_mgr.config)
+            self._send_json(config_mgr.load_copy())
         elif self.path == "/api/autostart":
             self._send_json({"enabled": _is_autostart_enabled()})
         elif self.path == "/api/audio-devices":
@@ -210,10 +209,7 @@ class _SettingsHandler(BaseHTTPRequestHandler):
         config_mgr: ConfigManager = self.server.config_manager
         on_config_changed = self.server.on_config_changed
 
-        for key, value in data.items():
-            config_mgr.set(key, value)
-
-        config_mgr.save()
+        config_mgr.update_and_save(data)
 
         # 通知运行中的应用更新即时生效的配置
         if on_config_changed:

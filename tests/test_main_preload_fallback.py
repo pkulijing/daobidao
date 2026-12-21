@@ -88,6 +88,7 @@ def test_preload_falls_back_to_0_6b_when_configured_load_fails(wi):
 
     assert ok is True
     assert wi.stt is fake_0_6b
+    assert str(wi.download_manager.cache_root) == "/tmp/fake-cache"
     mock_cls.assert_called_once_with(variant="0.6B")
     fake_0_6b.load.assert_called_once()
 

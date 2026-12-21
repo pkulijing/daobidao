@@ -429,3 +429,78 @@ def test_in_flight_streaming_survives_switch_to_cloud(
     cloud_stt.stream_step.assert_not_called()
     assert pasted == ["你好"]
     assert wi._stream_stt is None
+
+
+def test_switch_engine_failure_rollback_runs_while_switching_and_persists_with_shared_dict(
+    tmp_path, monkeypatch
+):
+    """即使 wi.config 与 config_mgr.config 共享同一 dict，失败回滚也必须在
+    switching=False 之前执行并成功把磁盘写回 prev_engine。
+    """
+    from daobidao.config_manager import ConfigManager
+
+    cfg_path = tmp_path / "c.yaml"
+    cfg_mgr = ConfigManager(config_path=str(cfg_path))
+    cfg_mgr.set("engine", "cloud")
+    cfg_mgr.save()
+
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+    monkeypatch.setattr(
+        "daobidao.__main__.create_stt_engine",
+        lambda cfg: cloud_stt,
+    )
+    wi = WhisperInput(cfg_mgr.config)
+    seen_switching: list[bool] = []
+
+    def _rollback(failed: str, prev: str) -> None:
+        seen_switching.append(wi.stt_switch_status()["switching"])
+        cfg_mgr.compare_and_set_and_save("engine", failed, prev)
+
+    wi.set_engine_rollback_callback(_rollback)
+    try:
+        # 模拟 HTTP /api/config 就地写入失败目标并触发切换
+        cfg_mgr.set("engine", "qwen3")
+        cfg_mgr.save()
+        with patch(
+            "daobidao.stt.qwen3.Qwen3ASRSTT",
+            side_effect=RuntimeError("offline"),
+        ):
+            wi.on_config_changed({"engine": "qwen3"})
+            status = _wait_until_not_switching(wi)
+    finally:
+        wi.stop_worker(timeout=1.0)
+
+    assert seen_switching == [True]
+    assert wi.stt is cloud_stt
+    assert wi.config["engine"] == "cloud"
+    assert cfg_mgr.get("engine") == "cloud"
+    reloaded = ConfigManager(config_path=str(cfg_path))
+    assert reloaded.get("engine") == "cloud"
+    assert "offline" in status["error"]
+
+
+def test_same_engine_pending_flat_uses_latest_config_under_lock(
+    wi: WhisperInput,
+):
+    """same-engine + pending_flat 分支必须读取锁内最新 config，不能用旧快照。"""
+    cloud_stt = MagicMock()
+    cloud_stt.engine_name = "cloud"
+    wi.stt = cloud_stt
+    wi.config["engine"] = "cloud"
+    wi.config["cloud"] = {"model": "new"}
+
+    wi._switch_stt_engine(
+        "cloud",
+        pending_flat={"cloud.model": "old"},
+    )
+    cloud_stt.configure.assert_called_once()
+    assert cloud_stt.configure.call_args.kwargs["model"] == "new"
+
+    # 若调用方误传旧快照关键字参数（应已移除），不能把 model 覆盖回 old
+    with pytest.raises(TypeError):
+        wi._switch_stt_engine(
+            "cloud",
+            pending_flat={"cloud.model": "old"},
+            cloud_snapshot={"model": "old"},
+        )
