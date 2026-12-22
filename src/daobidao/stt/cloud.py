@@ -271,8 +271,10 @@ def _transcribe_chat_completions(
         )
     else:
         sys_parts = [
-            "Transcribe the speech accurately. "
-            "Output ONLY the transcription text."
+            (
+                "Transcribe the speech accurately. "
+                "Output ONLY the transcription text."
+            )
         ]
         if cfg.language_mode in ("zh", "en"):
             sys_parts.append(f"Primary language: {cfg.language_mode}.")
