@@ -30,3 +30,9 @@ pip uninstall whisper-input
 ```
 
 详见 [github.com/pkulijing/daobidao](https://github.com/pkulijing/daobidao)。
+
+## 许可证
+
+pkulijing 的原创代码、配置和文档采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)。第三方内容沿用各自的许可。
+
+此前按 MIT 授予的权利继续有效。

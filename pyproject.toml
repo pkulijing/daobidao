@@ -1,9 +1,10 @@
 [project]
 name = "daobidao"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "NOTICE"]
 version = "1.1.1"
 description = "叨逼叨 - 跨平台本地语音输入工具(中英日韩粤,Qwen3-ASR ONNX 本地推理)"
 readme = "README.md"
-license = { text = "MIT" }
 authors = [
     { email = "pkuyplijing@gmail.com" },
 ]
@@ -23,7 +24,6 @@ classifiers = [
     "Environment :: X11 Applications",
     "Environment :: MacOS X",
     "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: MIT License",
     "Natural Language :: Chinese (Simplified)",
     "Natural Language :: English",
     "Operating System :: POSIX :: Linux",

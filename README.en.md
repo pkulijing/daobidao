@@ -67,4 +67,6 @@ A browser settings page opens on startup (also accessible via system tray). Swit
 
 ## License
 
-MIT
+The original code and documentation by pkulijing are licensed under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). Third-party material retains its original terms.
+
+Earlier MIT grants remain in effect. Contributions by dimangopie remain under MIT. See [NOTICE](NOTICE).

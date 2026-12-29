@@ -31,7 +31,7 @@ Linux 上等价命令(需要 `apt install ffmpeg`):
 ffmpeg -i zh.m4a -ar 16000 -ac 1 -c:a pcm_s16le zh.wav
 ```
 
-**许可**:作者自己录的内容(古文 + 自己的声音),与本项目代码同 MIT 许可。
+**许可**:作者自己录的内容(古文 + 自己的声音),录音保留 MIT 许可。
 
 ## `zh_long.wav`(+ `zh_long.m4a` 源文件)
 
@@ -49,7 +49,7 @@ ffmpeg -i zh_long.m4a -ar 16000 -ac 1 -c:a pcm_s16le zh_long.wav
 
 **为什么 122s 而不是 90s**:对话里跟用户约定的目标是 ≥ 90s 触发两端滑窗,实际录到 122s 多了 30s 余量。spike(`scripts/spike_qwen3_long_audio.py`)用这段实测了 audio token 速率 ~13/s、committed token 速率 ~3.4/s,反推 700/400 阈值对得上。
 
-**许可**:作者自己录的(自己的声音 + 公开历史话题),与本项目代码同 MIT。
+**许可**:作者自己录的(自己的声音 + 公开历史话题),录音保留 MIT 许可。
 
 ## `whisper_mel_golden_zh.npy`
 

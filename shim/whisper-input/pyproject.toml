@@ -1,9 +1,10 @@
 [project]
 name = "whisper-input"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 version = "0.9.0"
 description = "已改名为 daobidao,本包仅做转发(shim)。请运行 `pip install daobidao`。"
 readme = "README.md"
-license = { text = "MIT" }
 authors = [
     { email = "pkuyplijing@gmail.com" },
 ]
@@ -11,7 +12,6 @@ requires-python = ">=3.12.13,<3.13"
 keywords = ["daobidao", "whisper-input", "renamed"]
 classifiers = [
     "Development Status :: 7 - Inactive",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
 ]

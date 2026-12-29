@@ -65,6 +65,8 @@ daobidao --help           # 更多选项
 
 启动后自动打开浏览器设置页，也可通过系统托盘访问。支持在设置页切换模型大小（0.6B / 1.7B）、快捷键、界面语言等。
 
-## License
+## 许可证
 
-MIT
+pkulijing 的原创代码、配置和文档采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)。第三方内容沿用各自的许可。
+
+此前按 MIT 授予的权利继续有效。dimangopie 的贡献保留 MIT 许可，详见 [NOTICE](NOTICE)。
