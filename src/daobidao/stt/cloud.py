@@ -3,11 +3,14 @@
 Uses Python stdlib only (``urllib.request``, ``json``, ``wave``, ``base64``) —
 zero extra dependencies.
 
-Supports two wire protocols (auto-detected by ``base_url`` / ``model``):
+Supports three wire protocols (auto-detected by ``base_url`` / ``model``):
   1. ``chat_completions`` (``POST {base_url}/chat/completions``, JSON with
      ``input_audio``) — used by DashScope ``qwen3-asr-flash`` and multimodal
      chat-audio models.
-  2. ``audio_transcriptions`` (``POST {base_url}/audio/transcriptions``,
+  2. ``dashscope_native`` (``POST .../api/v1/services/aigc/multimodal-generation/generation``,
+     JSON with ``input.messages`` and ``parameters``) — used by DashScope
+     ``qwen-audio-4-asr``, ``qwen-audio-3.x-asr-flash``, and native endpoints.
+  3. ``audio_transcriptions`` (``POST {base_url}/audio/transcriptions``,
      ``multipart/form-data``) — used by OpenAI, Groq, SiliconFlow, etc.
 """
 
@@ -38,10 +41,17 @@ DEFAULT_CLOUD_TIMEOUT_S = 15.0
 VALID_API_STYLES: tuple[str, ...] = (
     "auto",
     "chat_completions",
+    "dashscope_native",
     "audio_transcriptions",
 )
 _VALID_LANGUAGE_MODES: tuple[str, ...] = ("mixed", "auto", "zh", "en")
 _MIN_AUDIO_SEC = 0.1
+_DASHSCOPE_NATIVE_SUFFIX = "/services/aigc/multimodal-generation/generation"
+_DASHSCOPE_NATIVE_PATH = f"/api/v1{_DASHSCOPE_NATIVE_SUFFIX}"
+_DASHSCOPE_NATIVE_MODEL_PREFIXES: tuple[str, ...] = (
+    "qwen-audio-4-",
+    "qwen-audio-3.",
+)
 _DASHSCOPE_EXACT_HOSTS: tuple[str, ...] = (
     "dashscope.aliyuncs.com",
     "dashscope-intl.aliyuncs.com",
@@ -73,6 +83,31 @@ def _is_dashscope_host(host: str) -> bool:
     return host in _DASHSCOPE_EXACT_HOSTS or host.endswith(
         _DASHSCOPE_HOST_SUBDOMAINS
     )
+
+
+def _is_dashscope_native_model(model: str) -> bool:
+    return model.lower().startswith(_DASHSCOPE_NATIVE_MODEL_PREFIXES)
+
+
+def _build_dashscope_native_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith(_DASHSCOPE_NATIVE_SUFFIX):
+        return base
+    for suffix in ("/compatible-mode/v1", "/api/v1"):
+        if base.endswith(suffix):
+            return f"{base[: -len(suffix)]}{_DASHSCOPE_NATIVE_PATH}"
+    return f"{base}{_DASHSCOPE_NATIVE_PATH}"
+
+
+class CloudHTTPError(RuntimeError):
+    """HTTP error raised by a cloud ASR endpoint with formatted detail."""
+
+    def __init__(self, status_code: int, reason: str, raw_body: bytes = b""):
+        self.status_code = status_code
+        self.reason = reason
+        super().__init__(
+            _format_http_error_parts(status_code, reason, raw_body)
+        )
 
 
 @dataclass
@@ -138,10 +173,14 @@ def _resolve_api_style_and_url(cfg: CloudASRConfig) -> tuple[str, str]:
     if not base or not model:
         raise ValueError("base_url and model are required")
 
+    if base.endswith(_DASHSCOPE_NATIVE_SUFFIX):
+        return "dashscope_native", base
     if base.endswith("/chat/completions"):
         return "chat_completions", base
     if base.endswith("/audio/transcriptions"):
         return "audio_transcriptions", base
+    if cfg.api_style == "dashscope_native":
+        return "dashscope_native", _build_dashscope_native_url(base)
     if cfg.api_style == "chat_completions":
         return "chat_completions", f"{base}/chat/completions"
     if cfg.api_style == "audio_transcriptions":
@@ -149,6 +188,14 @@ def _resolve_api_style_and_url(cfg: CloudASRConfig) -> tuple[str, str]:
 
     host = (urllib.parse.urlparse(base).hostname or "").lower()
     model_l = model.lower()
+    if _is_dashscope_host(host) and (
+        base.endswith("/api/v1") or _is_dashscope_native_model(model_l)
+    ):
+        return "dashscope_native", _build_dashscope_native_url(base)
+    if _is_dashscope_native_model(model_l) and base.endswith(
+        ("/compatible-mode/v1", "/api/v1")
+    ):
+        return "dashscope_native", _build_dashscope_native_url(base)
     if _is_dashscope_host(host) or any(
         tok in model_l for tok in _CHAT_AUDIO_MODEL_TOKENS
     ):
@@ -156,35 +203,68 @@ def _resolve_api_style_and_url(cfg: CloudASRConfig) -> tuple[str, str]:
     return "audio_transcriptions", f"{base}/audio/transcriptions"
 
 
-def _format_http_error(exc: urllib.error.HTTPError) -> str:
-    """Format an ``HTTPError`` with a short detail snippet when available."""
+def _format_http_error_parts(
+    status_code: int, reason: str, raw_bytes: bytes
+) -> str:
+    """Format HTTP status, reason, and a short detail snippet from raw body."""
     detail = ""
-    try:
-        raw_bytes = exc.read(512)
-        if raw_bytes:
-            text = raw_bytes.decode("utf-8", errors="replace").strip()
-            try:
-                parsed = json.loads(text)
-            except ValueError:
-                detail = text[:200]
-            else:
-                if isinstance(parsed, dict):
-                    err = parsed.get("error")
-                    if isinstance(err, dict) and err.get("message"):
-                        detail = str(err["message"]).strip()[:200]
-                    elif parsed.get("message"):
-                        detail = str(parsed["message"]).strip()[:200]
-                    else:
-                        detail = text[:200]
+    if raw_bytes:
+        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            detail = text[:200]
+        else:
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    detail = str(err["message"]).strip()[:200]
+                elif parsed.get("message"):
+                    detail = str(parsed["message"]).strip()[:200]
                 else:
                     detail = text[:200]
+            else:
+                detail = text[:200]
+
+    base = f"HTTP {status_code}: {reason}"
+    return f"{base} - {detail}" if detail else base
+
+
+def _read_and_close_http_error(exc: urllib.error.HTTPError) -> bytes:
+    """Read up to 1024 bytes from an ``HTTPError`` and always close it."""
+    try:
+        return exc.read(1024) or b""
     except Exception:
-        detail = ""
+        return b""
     finally:
         exc.close()
 
-    base = f"HTTP {exc.code}: {exc.reason}"
-    return f"{base} - {detail}" if detail else base
+
+def _format_http_error(exc: urllib.error.HTTPError) -> str:
+    """Format an ``HTTPError`` with a short detail snippet when available."""
+    raw_bytes = _read_and_close_http_error(exc)
+    return _format_http_error_parts(exc.code, exc.reason, raw_bytes)
+
+
+def _http_error_to_cloud_error(exc: urllib.error.HTTPError) -> CloudHTTPError:
+    """Read and close ``exc`` once, returning a ``CloudHTTPError``."""
+    raw_bytes = _read_and_close_http_error(exc)
+    return CloudHTTPError(exc.code, exc.reason, raw_bytes)
+
+
+def _is_dashscope_no_words_error(raw_bytes: bytes) -> bool:
+    """Return True when DashScope native reports silence (no words)."""
+    if not raw_bytes:
+        return False
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    msg = str(parsed.get("message") or "").upper()
+    code = str(parsed.get("code") or "").upper()
+    return "ASR_RESPONSE_HAVE_NO_WORDS" in msg or "NO_WORDS" in code
 
 
 def _wav_duration_seconds(wav_data: bytes) -> float | None:
@@ -197,6 +277,16 @@ def _wav_duration_seconds(wav_data: bytes) -> float | None:
             return wf.getnframes() / framerate
     except (wave.Error, EOFError):
         return None
+
+
+def _wav_sample_rate(wav_data: bytes, default: int = 16000) -> int:
+    """Return WAV sample rate in Hz, or ``default`` if header is unreadable."""
+    try:
+        with wave.open(io.BytesIO(wav_data), "rb") as wf:
+            rate = wf.getframerate()
+            return rate if rate > 0 else default
+    except (wave.Error, EOFError):
+        return default
 
 
 def _extract_chat_content(raw: dict) -> str:
@@ -246,7 +336,12 @@ def _transcribe_chat_completions(
         messages: list[dict[str, object]] = []
         if cfg.hotwords:
             messages.append(
-                {"role": "system", "content": ", ".join(cfg.hotwords)}
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": ", ".join(cfg.hotwords)}
+                    ],
+                }
             )
         messages.append(
             {
@@ -417,10 +512,143 @@ def _transcribe_audio_endpoint(
     raise ValueError("unexpected JSON response from cloud ASR endpoint")
 
 
+def _extract_dashscope_native_content(raw: dict) -> str:
+    """Extract transcription text from a DashScope native JSON response."""
+    if not isinstance(raw, dict):
+        raise ValueError("unexpected dashscope native response type")
+
+    saw_text_str = False
+
+    top_text = raw.get("text")
+    if isinstance(top_text, str):
+        saw_text_str = True
+        if top_text.strip():
+            return top_text.strip()
+
+    sentence = raw.get("sentence")
+    if isinstance(sentence, dict):
+        sent_text = sentence.get("text")
+        if isinstance(sent_text, str):
+            saw_text_str = True
+            if sent_text.strip():
+                return sent_text.strip()
+
+    output = raw.get("output")
+    if output is not None:
+        if not isinstance(output, dict):
+            raise ValueError(
+                "unexpected output type in dashscope native response"
+            )
+        if "choices" in output:
+            return _extract_chat_content(output)
+        out_text = output.get("text")
+        if isinstance(out_text, str):
+            saw_text_str = True
+            if out_text.strip():
+                return out_text.strip()
+        out_sentence = output.get("sentence")
+        if isinstance(out_sentence, dict):
+            os_text = out_sentence.get("text")
+            if isinstance(os_text, str):
+                saw_text_str = True
+                if os_text.strip():
+                    return os_text.strip()
+
+    if saw_text_str:
+        return ""
+    raise ValueError("missing transcription text in dashscope native response")
+
+
+def _transcribe_dashscope_native(
+    wav_data: bytes, url: str, cfg: CloudASRConfig
+) -> str:
+    b64 = base64.b64encode(wav_data).decode("ascii")
+    messages: list[dict[str, object]] = []
+    if cfg.hotwords:
+        messages.append(
+            {"role": "system", "content": [{"text": ", ".join(cfg.hotwords)}]}
+        )
+    messages.append(
+        {
+            "role": "user",
+            "content": [{"audio": f"data:audio/wav;base64,{b64}"}],
+        }
+    )
+    base_params: dict[str, object] = {
+        "format": "wav",
+        "sample_rate": _wav_sample_rate(wav_data),
+    }
+    has_asr_options = cfg.language_mode in ("zh", "en")
+    headers = {"Content-Type": "application/json"}
+    if cfg.api_key:
+        headers["Authorization"] = f"Bearer {cfg.api_key}"
+
+    started = time.monotonic()
+
+    def _post_json(params: dict[str, object], timeout: float) -> dict:
+        payload: dict[str, object] = {
+            "model": cfg.model,
+            "input": {"messages": messages},
+            "parameters": params,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    if has_asr_options:
+        params_with_opts = {
+            **base_params,
+            "asr_options": {"language": cfg.language_mode},
+        }
+        try:
+            raw = _post_json(params_with_opts, timeout=cfg.timeout_s)
+        except urllib.error.HTTPError as exc:
+            raw_err = _read_and_close_http_error(exc)
+            if exc.code == 400 and _is_dashscope_no_words_error(raw_err):
+                return ""
+            if exc.code not in (400, 422):
+                raise CloudHTTPError(exc.code, exc.reason, raw_err) from exc
+            remaining = cfg.timeout_s - (time.monotonic() - started)
+            if remaining <= 0.05:
+                raise CloudHTTPError(exc.code, exc.reason, raw_err) from exc
+            logger.debug(
+                "cloud_asr_native_retry_without_asr_options",
+                status=exc.code,
+            )
+            try:
+                raw = _post_json(base_params, timeout=remaining)
+            except urllib.error.HTTPError as retry_exc:
+                retry_err = _read_and_close_http_error(retry_exc)
+                if retry_exc.code == 400 and _is_dashscope_no_words_error(
+                    retry_err
+                ):
+                    return ""
+                raise CloudHTTPError(
+                    retry_exc.code, retry_exc.reason, retry_err
+                ) from retry_exc
+    else:
+        try:
+            raw = _post_json(base_params, timeout=cfg.timeout_s)
+        except urllib.error.HTTPError as exc:
+            raw_err = _read_and_close_http_error(exc)
+            if exc.code == 400 and _is_dashscope_no_words_error(raw_err):
+                return ""
+            raise CloudHTTPError(exc.code, exc.reason, raw_err) from exc
+
+    return _extract_dashscope_native_content(raw)
+
+
 def _transcribe_wav(wav_data: bytes, cfg: CloudASRConfig) -> tuple[str, str]:
     """Dispatch transcription and return ``(text, resolved_style)``."""
     style, url = _resolve_api_style_and_url(cfg)
-    if style == "chat_completions":
+    if style == "dashscope_native":
+        text = _transcribe_dashscope_native(wav_data, url, cfg)
+    elif style == "chat_completions":
         text = _transcribe_chat_completions(wav_data, url, cfg)
     else:
         text = _transcribe_audio_endpoint(wav_data, url, cfg)
@@ -523,7 +751,10 @@ class CloudASRSTT(BaseSTT):
             return ""
         cfg = self.config
         t0 = time.perf_counter()
-        text, style = _transcribe_wav(wav_data, cfg)
+        try:
+            text, style = _transcribe_wav(wav_data, cfg)
+        except urllib.error.HTTPError as exc:
+            raise _http_error_to_cloud_error(exc) from exc
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
             "cloud_asr_transcribe_done",

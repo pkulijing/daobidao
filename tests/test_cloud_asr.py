@@ -17,6 +17,7 @@ from daobidao.stt.cloud import (
     DEFAULT_CLOUD_TIMEOUT_S,
     CloudASRConfig,
     CloudASRSTT,
+    CloudHTTPError,
     _resolve_api_style_and_url,
     probe_cloud_connection,
 )
@@ -202,6 +203,69 @@ def test_config_clamps_timeout_and_sanitizes_enums():
             "chat_completions",
             "https://api.example.com/v1/chat/completions",
         ),
+        (
+            "https://ws123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            "qwen-audio-4-asr",
+            "auto",
+            "dashscope_native",
+            "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "qwen-audio-3.1-asr-flash",
+            "auto",
+            "dashscope_native",
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://dashscope.aliyuncs.com/api/v1",
+            "qwen3-asr-flash",
+            "auto",
+            "dashscope_native",
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://custom.example.com/api/v1/services/aigc/multimodal-generation/generation",
+            "any-model",
+            "auto",
+            "dashscope_native",
+            "https://custom.example.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://dashscope.aliyuncs.com",
+            "qwen3-asr-flash",
+            "dashscope_native",
+            "dashscope_native",
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://dashscope.aliyuncs.com/api/v1",
+            "qwen3-asr-flash",
+            "dashscope_native",
+            "dashscope_native",
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://proxy.example.com/bailian/compatible-mode/v1",
+            "qwen-audio-4-asr",
+            "dashscope_native",
+            "dashscope_native",
+            "https://proxy.example.com/bailian/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://proxy.example.com/compatible-mode/v1",
+            "qwen-audio-4-asr",
+            "auto",
+            "dashscope_native",
+            "https://proxy.example.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://proxy.example.com/v1",
+            "qwen-audio-4-asr",
+            "auto",
+            "chat_completions",
+            "https://proxy.example.com/v1/chat/completions",
+        ),
     ],
 )
 def test_resolve_api_style_and_url(
@@ -260,7 +324,7 @@ def test_dashscope_chat_completions_payload_and_response():
     assert payload["asr_options"] == {"language": "zh"}
     assert payload["messages"][0] == {
         "role": "system",
-        "content": "Kubernetes, daobidao",
+        "content": [{"type": "text", "text": "Kubernetes, daobidao"}],
     }
     expected_b64 = base64.b64encode(wav).decode("ascii")
     assert payload["messages"][1]["content"][0]["input_audio"]["data"] == (
@@ -540,3 +604,373 @@ def test_probe_cloud_connection_cases():
     assert ok is False
     assert "400" in msg
     assert "bad audio" in msg
+
+
+# --- CloudHTTPError conversion in CloudASRSTT.transcribe ---
+
+
+def test_transcribe_converts_http_error_to_cloud_http_error_and_closes():
+    wav = _make_wav(0.3)
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen3-asr-flash",
+    )
+    closed = {"flag": False}
+
+    class _TrackedHTTPError(urllib.error.HTTPError):
+        def close(self):
+            closed["flag"] = True
+
+    body = json.dumps(
+        {
+            "error": {
+                "message": "The dedicated task `asr` does not support this input."
+            }
+        }
+    ).encode("utf-8")
+    err = _TrackedHTTPError(
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        400,
+        "Bad Request",
+        {},
+        io.BytesIO(body),  # type: ignore[arg-type]
+    )
+
+    with (
+        patch("urllib.request.urlopen", side_effect=err),
+        pytest.raises(CloudHTTPError) as exc_info,
+    ):
+        stt.transcribe(wav)
+
+    assert isinstance(exc_info.value, RuntimeError)
+    assert exc_info.value.status_code == 400
+    assert "400" in str(exc_info.value)
+    assert "dedicated task" in str(exc_info.value)
+    assert closed["flag"] is True
+
+
+# --- DashScope native multimodal-generation path ---
+
+
+def test_dashscope_native_payload_and_response():
+    wav = _make_wav(0.3, sample_rate=24000)
+    stt = CloudASRSTT(
+        base_url="https://ws123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        api_key="sk-native",
+        model="qwen-audio-4-asr",
+        language_mode="zh",
+        hotwords=["ISBN", "Kubernetes"],
+    )
+    captured = {}
+
+    def fake_urlopen(req, timeout):
+        captured["url"] = req.full_url
+        captured["auth"] = req.get_header("Authorization")
+        captured["timeout"] = timeout
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _FakeHTTPResponse(
+            json.dumps(
+                {
+                    "sentence": {"text": "  你好 ISBN  "},
+                    "text": "  你好 ISBN  ",
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        out = stt.transcribe(wav)
+
+    assert out == "你好 ISBN"
+    assert captured["url"] == (
+        "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    )
+    assert captured["auth"] == "Bearer sk-native"
+    payload = captured["payload"]
+    assert payload["model"] == "qwen-audio-4-asr"
+    assert payload["input"]["messages"][0] == {
+        "role": "system",
+        "content": [{"text": "ISBN, Kubernetes"}],
+    }
+    expected_b64 = base64.b64encode(wav).decode("ascii")
+    assert payload["input"]["messages"][1] == {
+        "role": "user",
+        "content": [{"audio": f"data:audio/wav;base64,{expected_b64}"}],
+    }
+    assert payload["parameters"] == {
+        "format": "wav",
+        "sample_rate": 24000,
+        "asr_options": {"language": "zh"},
+    }
+
+
+def test_dashscope_native_mixed_mode_omits_asr_options():
+    wav = _make_wav(0.3, sample_rate=16000)
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+        language_mode="mixed",
+    )
+    captured = {}
+
+    def fake_urlopen(req, timeout):
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _FakeHTTPResponse(
+            json.dumps({"text": "ok"}, ensure_ascii=False).encode("utf-8")
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        assert stt.transcribe(wav) == "ok"
+
+    assert captured["payload"]["parameters"] == {
+        "format": "wav",
+        "sample_rate": 16000,
+    }
+    assert len(captured["payload"]["input"]["messages"]) == 1
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"sentence": {"text": "你好"}, "text": "你好"}, "你好"),
+        ({"text": "", "sentence": {"text": "仅句内"}}, "仅句内"),
+        (
+            {"output": {"sentence": {"text": "输出内"}, "text": "输出内"}},
+            "输出内",
+        ),
+        (
+            {
+                "output": {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": [{"text": "块1"}, {"text": "块2"}]
+                            },
+                        }
+                    ]
+                }
+            },
+            "块1块2",
+        ),
+        ({"sentence": {"text": ""}}, ""),
+        ({"output": {"text": ""}}, ""),
+        ({"output": {"sentence": {"text": "   "}}}, ""),
+    ],
+)
+def test_dashscope_native_response_shapes(body, expected):
+    wav = _make_wav(0.3)
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+    )
+    raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(raw)):
+        assert stt.transcribe(wav) == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {"status": "ok"},
+        {"output": "not-a-dict"},
+        {
+            "output": {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": [{"text": "截断"}]},
+                    }
+                ]
+            }
+        },
+        {"sentence": {"text": None}, "text": None},
+    ],
+)
+def test_dashscope_native_rejects_malformed_or_incomplete_responses(body):
+    wav = _make_wav(0.3)
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+    )
+    raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    with (
+        patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(raw)),
+        pytest.raises(ValueError),
+    ):
+        stt.transcribe(wav)
+
+
+def test_dashscope_native_silence_no_words_returns_empty_and_probe_ok():
+    wav = _make_wav(0.3)
+    url = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    no_words_body = json.dumps(
+        {
+            "request_id": "req-1",
+            "code": "CLIENT_ERROR",
+            "message": "ASR_RESPONSE_HAVE_NO_WORDS",
+        }
+    ).encode("utf-8")
+
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+        language_mode="zh",
+    )
+    calls = 0
+
+    def fake_urlopen(req, timeout):
+        nonlocal calls
+        calls += 1
+        raise _make_http_error(url, 400, "Bad Request", no_words_body)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        assert stt.transcribe(wav) == ""
+    assert calls == 1
+
+    cfg = CloudASRConfig(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+    )
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_make_http_error(url, 400, "Bad Request", no_words_body),
+    ):
+        ok, msg = probe_cloud_connection(cfg)
+    assert ok is True
+    assert msg == "qwen-audio-4-asr (dashscope_native)"
+
+
+def test_dashscope_native_real_400_preserves_detail_without_double_read():
+    wav = _make_wav(0.3)
+    url = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    err_body = json.dumps(
+        {
+            "request_id": "req-2",
+            "code": "UNSUPPORTED_FORMAT",
+            "message": "format is empty",
+        }
+    ).encode("utf-8")
+
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+    )
+    with (
+        patch(
+            "urllib.request.urlopen",
+            side_effect=_make_http_error(url, 400, "Bad Request", err_body),
+        ),
+        pytest.raises(CloudHTTPError) as exc_info,
+    ):
+        stt.transcribe(wav)
+    assert "400" in str(exc_info.value)
+    assert "format is empty" in str(exc_info.value)
+
+    cfg = CloudASRConfig(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+    )
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_make_http_error(url, 400, "Bad Request", err_body),
+    ):
+        ok, msg = probe_cloud_connection(cfg)
+    assert ok is False
+    assert msg == "HTTP 400: Bad Request - format is empty"
+
+
+@pytest.mark.parametrize("status_code", [400, 422])
+def test_dashscope_native_retries_without_asr_options_respecting_budget(
+    status_code: int,
+):
+    wav = _make_wav(0.3)
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+        language_mode="en",
+        timeout_s=10.0,
+    )
+    payloads: list[dict] = []
+    timeouts: list[float] = []
+    closed = {"flag": False}
+    now_vals = iter([100.0, 102.0])
+
+    class _TrackedHTTPError(urllib.error.HTTPError):
+        def close(self):
+            closed["flag"] = True
+
+    def fake_urlopen(req, timeout):
+        payloads.append(json.loads(req.data.decode("utf-8")))
+        timeouts.append(timeout)
+        if len(payloads) == 1:
+            raise _TrackedHTTPError(
+                req.full_url,
+                status_code,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"message":"invalid asr_options"}'),  # type: ignore[arg-type]
+            )
+        return _FakeHTTPResponse(
+            json.dumps({"text": "hello native"}).encode("utf-8")
+        )
+
+    with (
+        patch(
+            "daobidao.stt.cloud.time.monotonic",
+            side_effect=lambda: next(now_vals),
+        ),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        assert stt.transcribe(wav) == "hello native"
+
+    assert closed["flag"] is True
+    assert len(payloads) == 2
+    assert payloads[0]["parameters"]["asr_options"] == {"language": "en"}
+    assert "asr_options" not in payloads[1]["parameters"]
+    assert timeouts[0] == pytest.approx(10.0)
+    assert timeouts[1] == pytest.approx(8.0)
+
+
+def test_dashscope_native_does_not_retry_when_budget_exhausted():
+    wav = _make_wav(0.3)
+    stt = CloudASRSTT(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="qwen-audio-4-asr",
+        language_mode="en",
+        timeout_s=10.0,
+    )
+    calls = 0
+    closed = {"flag": False}
+    now_vals = iter([100.0, 109.96])
+
+    class _TrackedHTTPError(urllib.error.HTTPError):
+        def close(self):
+            closed["flag"] = True
+
+    def fake_urlopen(req, timeout):
+        nonlocal calls
+        calls += 1
+        raise _TrackedHTTPError(
+            req.full_url,
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"message":"invalid asr_options"}'),  # type: ignore[arg-type]
+        )
+
+    with (
+        patch(
+            "daobidao.stt.cloud.time.monotonic",
+            side_effect=lambda: next(now_vals),
+        ),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+        pytest.raises(CloudHTTPError) as exc_info,
+    ):
+        stt.transcribe(wav)
+
+    assert calls == 1
+    assert closed["flag"] is True
+    assert exc_info.value.status_code == 400
+    assert "invalid asr_options" in str(exc_info.value)

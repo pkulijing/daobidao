@@ -408,7 +408,7 @@
     <div class="setting-row">
       <div>
         <div class="setting-label" data-i18n="settings.cloud_model">模型名称</div>
-        <div class="setting-desc" data-i18n="settings.cloud_model_desc">如 qwen3-asr-flash / whisper-large-v3-turbo</div>
+        <div class="setting-desc" data-i18n="settings.cloud_model_desc">如 qwen-audio-4-asr / qwen3-asr-flash / whisper-large-v3-turbo</div>
       </div>
       <input type="text" id="cloud_model" class="text-input"
         placeholder="qwen3-asr-flash">
@@ -1269,7 +1269,11 @@ async function testCloudSttConnection() {
         model: document.getElementById('cloud_model').value.trim(),
         timeout_s: parseFloat(
           document.getElementById('cloud_timeout_s').value
-        ) || 15.0
+        ) || 15.0,
+        language_mode: document.getElementById('qwen3_language_mode').value,
+        hotwords: parseHotwordsText(
+          document.getElementById('qwen3_hotwords').value
+        )
       })
     });
     var data = await res.json();

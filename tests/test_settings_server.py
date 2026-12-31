@@ -661,6 +661,54 @@ def test_cloud_stt_test_endpoint_validates_and_guards_saved_key(
     assert seen_cfgs[-1].api_key == "sk-cloud-secret"
 
 
+def test_cloud_stt_test_endpoint_merges_qwen3_language_and_hotwords(
+    running_server, monkeypatch
+):
+    host, port, mgr = running_server
+    mgr.set("qwen3.language_mode", "zh")
+    mgr.set("qwen3.hotwords", ["ISBN", "Kubernetes"])
+    mgr.save()
+
+    seen_cfgs = []
+
+    def fake_probe(cfg):
+        seen_cfgs.append(cfg)
+        return True, f"{cfg.model}:ok"
+
+    monkeypatch.setattr(
+        "daobidao.stt.cloud.probe_cloud_connection",
+        fake_probe,
+    )
+
+    # Omitting language_mode / hotwords inherits from qwen3 config
+    status, _ = _request(
+        "POST",
+        host,
+        port,
+        "/api/stt/cloud/test",
+        body={"model": "qwen3-asr-flash"},
+    )
+    assert status == 200
+    assert seen_cfgs[-1].language_mode == "zh"
+    assert seen_cfgs[-1].hotwords == ["ISBN", "Kubernetes"]
+
+    # Explicit overrides win
+    status, _ = _request(
+        "POST",
+        host,
+        port,
+        "/api/stt/cloud/test",
+        body={
+            "model": "qwen3-asr-flash",
+            "language_mode": "en",
+            "hotwords": ["TypeScript"],
+        },
+    )
+    assert status == 200
+    assert seen_cfgs[-1].language_mode == "en"
+    assert seen_cfgs[-1].hotwords == ["TypeScript"]
+
+
 def test_post_api_config_saves_cloud_engine_and_fields(running_server):
     host, port, mgr = running_server
     status, _ = _request(

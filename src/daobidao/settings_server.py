@@ -396,7 +396,12 @@ class _SettingsHandler(BaseHTTPRequestHandler):
                 return
 
         config_mgr: ConfigManager = self.server.config_manager
-        base_cfg = dict(config_mgr.config.get("cloud") or {})
+        base_cfg = dict(config_mgr.get("cloud") or {})
+        qw_cfg = dict(config_mgr.get("qwen3") or {})
+        if "language_mode" not in base_cfg and "language_mode" in qw_cfg:
+            base_cfg["language_mode"] = qw_cfg["language_mode"]
+        if "hotwords" not in base_cfg and "hotwords" in qw_cfg:
+            base_cfg["hotwords"] = qw_cfg["hotwords"]
         saved_url = str(base_cfg.get("base_url") or "").strip().rstrip("/")
         req_url = override.get("base_url")
         if (

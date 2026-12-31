@@ -33,13 +33,13 @@ qwen3:
   hotwords: []
 
 # 云端语音识别 API 配置 (engine: cloud 时生效)
-# 支持阿里云百炼 qwen3-asr-flash 或任意 OpenAI 兼容语音转写接口
+# 支持阿里云百炼 qwen-audio-4-asr / qwen3-asr-flash 或任意 OpenAI 兼容语音转写接口
 cloud:
   base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
   api_key: ""
   model: "qwen3-asr-flash"
   timeout_s: 15.0
-  # auto (自动识别) / chat_completions / audio_transcriptions
+  # auto (自动识别) / chat_completions / dashscope_native / audio_transcriptions
   api_style: "auto"
 
 # 文本后处理(ITN 数字转换 / 中英空格 / 大小写 / 替换词典)

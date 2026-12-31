@@ -46,7 +46,7 @@ DEFAULT_CONFIG = {
         "api_key": "",
         "model": "qwen3-asr-flash",
         "timeout_s": 15.0,
-        "api_style": "auto",  # "auto" | "chat_completions" | "audio_transcriptions"
+        "api_style": "auto",  # "auto" | "chat_completions" | "dashscope_native" | "audio_transcriptions"
     },
     "postprocess": {
         "itn_enabled": True,  # 中文数字转阿拉伯数字 (一二三 -> 123)

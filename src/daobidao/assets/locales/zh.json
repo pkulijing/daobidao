@@ -14,7 +14,7 @@
   "settings.cloud_api_key": "API Key",
   "settings.cloud_api_key_desc": "填入云端服务商提供的密钥",
   "settings.cloud_model": "模型名称",
-  "settings.cloud_model_desc": "如 qwen3-asr-flash / whisper-large-v3-turbo",
+  "settings.cloud_model_desc": "如 qwen-audio-4-asr / qwen3-asr-flash / whisper-large-v3-turbo",
   "settings.cloud_timeout": "超时时间（秒）",
   "settings.cloud_timeout_desc": "单次识别请求的超时上限（1–120 秒）",
   "settings.cloud_test_btn": "测试连接",

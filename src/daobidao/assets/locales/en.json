@@ -14,7 +14,7 @@
   "settings.cloud_api_key": "API Key",
   "settings.cloud_api_key_desc": "API key from your cloud provider.",
   "settings.cloud_model": "Model Name",
-  "settings.cloud_model_desc": "e.g. qwen3-asr-flash / whisper-large-v3-turbo",
+  "settings.cloud_model_desc": "e.g. qwen-audio-4-asr / qwen3-asr-flash / whisper-large-v3-turbo",
   "settings.cloud_timeout": "Timeout (s)",
   "settings.cloud_timeout_desc": "Request timeout limit in seconds (1–120).",
   "settings.cloud_test_btn": "Test Connection",
