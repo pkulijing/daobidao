@@ -225,7 +225,7 @@
   "server.started": "Settings server started: http://127.0.0.1:{port}",
   "server.invalid_json": "Invalid JSON",
   "stt.unknown_engine": "Unknown STT engine: {engine}",
-  "cli.init_help": "Initialize: install .app bundle (macOS) + download STT model",
+  "cli.init_help": "Initialize: install macOS .app bundle or Linux desktop entry + download STT model",
   "cli.allow_multiple_help": "Skip the single-instance check, allowing multiple daobidao processes to coexist (settings_port still conflicts; each instance needs its own port)",
   "cli.verbose_help": "Print logs to the terminal in real-time and raise the level to DEBUG (default: file only)",
   "cli.quiet_help": "Print nothing to the terminal (default prints startup milestones and warnings)",

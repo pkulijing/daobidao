@@ -225,7 +225,7 @@
   "server.started": "Serveur de paramètres démarré : http://127.0.0.1:{port}",
   "server.invalid_json": "JSON invalide",
   "stt.unknown_engine": "Moteur STT inconnu : {engine}",
-  "cli.init_help": "Initialiser : installer le bundle .app (macOS) + télécharger le modèle STT",
+  "cli.init_help": "Initialiser : installer le bundle .app (macOS) ou l'entrée bureau (Linux) + télécharger le modèle STT",
   "cli.allow_multiple_help": "Ignorer la vérification d'instance unique, permettant à plusieurs daobidao de coexister (settings_port reste en conflit ; chaque instance doit avoir son propre port)",
   "cli.verbose_help": "Afficher les journaux dans le terminal en temps réel et passer le niveau à DEBUG (par défaut : fichier uniquement)",
   "cli.quiet_help": "N'afficher aucune sortie dans le terminal (par défaut : jalons de démarrage et avertissements)",

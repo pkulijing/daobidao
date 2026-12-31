@@ -6,7 +6,10 @@
 绝不允许触碰真实的 ~/.config/autostart/。
 """
 
+import sys
+
 from daobidao.backends import autostart_linux as al
+from daobidao.backends import desktop_linux as dl
 
 
 def test_load_desktop_template_contains_required_fields():
@@ -18,20 +21,60 @@ def test_load_desktop_template_contains_required_fields():
     assert "Type=Application" in text
 
 
-def test_set_autostart_true_writes_template(tmp_path, monkeypatch):
+def test_set_autostart_true_writes_resolved_exec(tmp_path, monkeypatch):
     target_dir = tmp_path / "autostart"
     target_file = target_dir / "daobidao.desktop"
     monkeypatch.setattr(al, "AUTOSTART_DIR", str(target_dir))
     monkeypatch.setattr(al, "AUTOSTART_FILE", str(target_file))
+    monkeypatch.setattr(
+        dl, "resolve_exec_command", lambda: "/home/user/.local/bin/daobidao"
+    )
 
     assert not al.is_autostart_enabled()
     al.set_autostart(True)
     assert target_file.is_file()
     assert al.is_autostart_enabled()
-    # 写入的内容就是模板
-    assert (
-        target_file.read_text(encoding="utf-8") == al._load_desktop_template()
+    assert target_file.read_text(encoding="utf-8") == dl.render_desktop_entry(
+        "/home/user/.local/bin/daobidao"
     )
+
+
+def test_set_autostart_true_falls_back_to_bare_exec(tmp_path, monkeypatch):
+    target_dir = tmp_path / "autostart"
+    target_file = target_dir / "daobidao.desktop"
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(al, "AUTOSTART_DIR", str(target_dir))
+    monkeypatch.setattr(al, "AUTOSTART_FILE", str(target_file))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(sys, "argv", ["python", "-m", "daobidao"])
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "venv/bin/python"))
+
+    al.set_autostart(True)
+    content = target_file.read_text(encoding="utf-8")
+    assert "Exec=daobidao\n" in content
+    assert content == al._load_desktop_template()
+
+
+def test_set_autostart_true_is_atomic_on_encode_error(tmp_path, monkeypatch):
+    import pytest
+
+    target_dir = tmp_path / "autostart"
+    target_dir.mkdir()
+    target_file = target_dir / "daobidao.desktop"
+    original = "[Desktop Entry]\nExec=/good/daobidao\n"
+    target_file.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(al, "AUTOSTART_DIR", str(target_dir))
+    monkeypatch.setattr(al, "AUTOSTART_FILE", str(target_file))
+    monkeypatch.setattr(
+        dl, "render_desktop_entry", lambda: "[Desktop Entry]\nExec=\udc80\n"
+    )
+
+    with pytest.raises(UnicodeEncodeError):
+        al.set_autostart(True)
+
+    assert target_file.read_text(encoding="utf-8") == original
 
 
 def test_set_autostart_false_removes_file(tmp_path, monkeypatch):

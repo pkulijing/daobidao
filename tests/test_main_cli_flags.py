@@ -60,12 +60,24 @@ def _run_init(monkeypatch, tmp_path, extra_argv: list[str]) -> MagicMock:
     """跑 `daobidao --init [extra]`,返回被打桩的 stt。"""
     fake_stt = MagicMock()
     fake_stt.variant = "0.6B"
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "venv/bin/python"))
     monkeypatch.setattr(
         "daobidao.__main__.create_stt_engine", lambda cfg: fake_stt
     )
     if sys.platform == "darwin":
         monkeypatch.setattr(
             "daobidao.backends.app_bundle_macos.install_app_bundle",
+            lambda *a, **kw: None,
+        )
+    elif sys.platform == "linux":
+        monkeypatch.setattr(
+            "daobidao.backends.desktop_linux._refresh_desktop_caches",
             lambda *a, **kw: None,
         )
     monkeypatch.setattr(
@@ -93,6 +105,49 @@ def test_init_prints_milestones_by_default(
     assert "叨逼叨" in err or "初始化" in err
 
 
+def test_init_linux_installs_desktop_entry_and_icon(
+    monkeypatch, tmp_path, _isolated_logging
+):
+    """显式模拟 sys.platform='linux' 并隔离宿主环境,验证 --init 写入桌面入口。"""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "venv/bin/python"))
+    monkeypatch.setattr(
+        "daobidao.backends.desktop_linux._refresh_desktop_caches",
+        lambda *a, **kw: None,
+    )
+    fake_stt = MagicMock()
+    fake_stt.variant = "0.6B"
+    monkeypatch.setattr(
+        "daobidao.__main__.create_stt_engine", lambda cfg: fake_stt
+    )
+    cfg = tmp_path / "config.yaml"
+    monkeypatch.setattr(sys, "argv", ["daobidao", "--init", "-c", str(cfg)])
+
+    from daobidao.__main__ import main
+
+    main()
+
+    desktop = tmp_path / "share" / "applications" / "daobidao.desktop"
+    icon = (
+        tmp_path
+        / "share"
+        / "icons"
+        / "hicolor"
+        / "256x256"
+        / "apps"
+        / "daobidao.png"
+    )
+    assert desktop.is_file()
+    assert "Exec=daobidao\n" in desktop.read_text(encoding="utf-8")
+    assert icon.is_file()
+
+
 def test_init_quiet_prints_nothing(
     monkeypatch, tmp_path, capsys, _isolated_logging
 ):
@@ -103,3 +158,81 @@ def test_init_quiet_prints_nothing(
     captured = capsys.readouterr()
     assert captured.err == ""
     assert captured.out == ""
+
+
+def test_maybe_ensure_linux_desktop_entry_modes(monkeypatch, tmp_path):
+    from daobidao.__main__ import _maybe_ensure_linux_desktop_entry
+
+    called = 0
+
+    def fake_ensure():
+        nonlocal called
+        called += 1
+
+    monkeypatch.setattr(
+        "daobidao.backends.desktop_linux.ensure_desktop_entry", fake_ensure
+    )
+
+    # Dev mode: skip
+    monkeypatch.setattr(
+        "daobidao.config_manager._find_project_root", lambda: tmp_path
+    )
+    _maybe_ensure_linux_desktop_entry()
+    assert called == 0
+
+    # Installed mode: call
+    monkeypatch.setattr(
+        "daobidao.config_manager._find_project_root", lambda: None
+    )
+    _maybe_ensure_linux_desktop_entry()
+    assert called == 1
+
+    # OSError: swallowed with warning log
+    def boom():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "daobidao.backends.desktop_linux.ensure_desktop_entry", boom
+    )
+    _maybe_ensure_linux_desktop_entry()  # must not raise
+
+
+def test_main_calls_linux_desktop_ensure_on_startup(
+    monkeypatch, tmp_path, _isolated_logging
+):
+    """从 main() 主入口验证非 --init Linux 分支确实接上了 ensure_desktop_entry。"""
+
+    class _StopAfterEnsureError(Exception):
+        pass
+
+    called = 0
+
+    def fake_ensure():
+        nonlocal called
+        called += 1
+
+    def stop_at_config(*args, **kwargs):
+        raise _StopAfterEnsureError
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(
+        "daobidao.config_manager._find_project_root", lambda: None
+    )
+    monkeypatch.setattr(
+        "daobidao.backends.desktop_linux.ensure_desktop_entry", fake_ensure
+    )
+    monkeypatch.setattr("daobidao.__main__.ConfigManager", stop_at_config)
+    monkeypatch.setattr(
+        sys, "argv", ["daobidao", "-c", str(tmp_path / "config.yaml")]
+    )
+
+    from daobidao.__main__ import main
+
+    with pytest.raises(_StopAfterEnsureError):
+        main()
+
+    assert called == 1

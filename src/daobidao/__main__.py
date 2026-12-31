@@ -1183,6 +1183,21 @@ def _resolve_log_level(config_mgr: ConfigManager, *, verbose: bool) -> str:
     return "DEBUG" if verbose else "INFO"
 
 
+def _maybe_ensure_linux_desktop_entry() -> None:
+    """Ensure Linux desktop entry and icon exist in installed mode."""
+    from daobidao.config_manager import _find_project_root
+
+    if _find_project_root() is not None:
+        return
+
+    from daobidao.backends.desktop_linux import ensure_desktop_entry
+
+    try:
+        ensure_desktop_entry()
+    except OSError as exc:
+        logger.warning("desktop_entry_install_failed", error=str(exc))
+
+
 def main():
     # 先加载 i18n（argparse 之前需要用到翻译）
     load_locales()
@@ -1262,13 +1277,17 @@ def main():
     if args.init:
         logger.info("init_start", message=t("init.start"))
 
-        # macOS: 安装 .app bundle
+        # macOS: 安装 .app bundle; Linux: 安装桌面应用入口与图标
         if sys.platform == "darwin":
             from daobidao.backends.app_bundle_macos import (
                 install_app_bundle,
             )
 
             install_app_bundle()
+        elif sys.platform == "linux":
+            from daobidao.backends.desktop_linux import install_desktop_entry
+
+            install_desktop_entry()
 
         # 下载 STT 模型
         logger.info("init_download_model", message=t("init.download_model"))
@@ -1330,6 +1349,8 @@ def main():
                         "跳过 .app bundle 路径,直接以 venv 进程启动"
                     ),
                 )
+    elif sys.platform == "linux":
+        _maybe_ensure_linux_desktop_entry()
 
     # 加载配置
     config_mgr = ConfigManager(args.config)
