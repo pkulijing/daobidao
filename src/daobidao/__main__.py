@@ -243,11 +243,14 @@ class WhisperInput:
         )
         self._stream_emitted_text: str = ""
         # 一次按键 → 说话 → 松手周期的引擎私有状态与绑定的 STT 实例
+        self._stream_lock = threading.Lock()
+        self._stopping = False
         self._stream_state = None
         self._stream_stt = None
-        # PortAudio 线程回调的 float32 chunk 累积器;凑够 ~2s 再触发 stream_step
+        # PortAudio 线程回调的 float32 chunk 累积器;阈值由当前 STT 引擎决定
         self._stream_audio_buffer: list[np.ndarray] = []
         self._stream_audio_samples = 0
+        self._stream_chunk_samples = STREAMING_CHUNK_SAMPLES
         self._stream_buffer_lock = threading.Lock()
 
         # --- 32 轮:麦克风离线检测 ---
@@ -337,20 +340,44 @@ class WhisperInput:
             stream_stt = self.stt
             try:
                 init_fn = stream_stt.init_stream_state
+                init_params = inspect.signature(init_fn).parameters
+                init_kwargs: dict = {}
                 repl_keys = tuple(self.postprocessor.config.replacements.keys())
-                if (
-                    repl_keys
-                    and "replacement_keys"
-                    in inspect.signature(init_fn).parameters
-                ):
-                    self._stream_state = init_fn(replacement_keys=repl_keys)
-                else:
-                    self._stream_state = init_fn()
-                self._stream_stt = stream_stt
+                if repl_keys and "replacement_keys" in init_params:
+                    init_kwargs["replacement_keys"] = repl_keys
+                if "sample_rate" in init_params:
+                    init_kwargs["sample_rate"] = self.recorder.sample_rate
+                new_state = init_fn(**init_kwargs)
+                with self._stream_lock:
+                    if self._stopping:
+                        should_abort = True
+                    else:
+                        should_abort = False
+                        self._stream_state = new_state
+                        self._stream_stt = stream_stt
+                if should_abort:
+                    close_fn = getattr(stream_stt, "close_stream_state", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            close_fn(new_state)
+                    return
+                raw_chunk = getattr(
+                    stream_stt,
+                    "streaming_chunk_samples",
+                    STREAMING_CHUNK_SAMPLES,
+                )
+                self._stream_chunk_samples = (
+                    raw_chunk
+                    if isinstance(raw_chunk, int)
+                    and not isinstance(raw_chunk, bool)
+                    and raw_chunk > 0
+                    else STREAMING_CHUNK_SAMPLES
+                )
             except Exception:
                 logger.exception("stream_init_failed")
-                self._stream_state = None
-                self._stream_stt = None
+                with self._stream_lock:
+                    self._stream_state = None
+                    self._stream_stt = None
                 # 回落:按离线路径录
                 try:
                     self.recorder.start()
@@ -362,9 +389,8 @@ class WhisperInput:
             try:
                 self.recorder.start_streaming(on_chunk=self._on_stream_chunk)
             except MicUnavailableError as exc:
-                # init_stream_state 已 set 但录音没起来 → 撤掉
-                self._stream_state = None
-                self._stream_stt = None
+                # init_stream_state 已 set 但录音没起来 → 关闭并撤掉
+                self._close_active_stream_state()
                 self._show_mic_offline_warning(exc.reason, exc.detail)
         else:
             try:
@@ -490,8 +516,7 @@ class WhisperInput:
             logger.exception("recorder_stop_after_device_lost_failed")
         # 流式状态清理(_finalize_stream_session 也做这事,但这里走的是
         # device_lost 短路路径,不能等 release 来 finalize)
-        self._stream_state = None
-        self._stream_stt = None
+        self._close_active_stream_state()
         self._reset_stream_accumulator()
         self._processing = False
         # 浮窗错误态 + 日志归因
@@ -525,7 +550,7 @@ class WhisperInput:
             self._stream_audio_buffer.append(audio_chunk)
             self._stream_audio_samples += audio_chunk.size
 
-            if self._stream_audio_samples >= STREAMING_CHUNK_SAMPLES:
+            if self._stream_audio_samples >= self._stream_chunk_samples:
                 swap_out = np.concatenate(self._stream_audio_buffer)
                 self._stream_audio_buffer.clear()
                 self._stream_audio_samples = 0
@@ -544,17 +569,18 @@ class WhisperInput:
 
     def _do_stream_step(self, audio_chunk: np.ndarray, is_last: bool) -> None:
         """Worker 线程里跑一次 stream_step,把 committed_delta 粘贴到焦点。"""
-        if self._stream_state is None:
+        with self._stream_lock:
+            state = self._stream_state
+            stream_stt = self._stream_stt
+        if state is None:
             # 正常结束或 race:final flush 已处理过
             if is_last:
                 self._finalize_stream_session()
             return
 
         try:
-            stream_stt = self._stream_stt or self.stt
-            evt = stream_stt.stream_step(
-                audio_chunk, self._stream_state, is_last=is_last
-            )
+            active_stt = stream_stt or self.stt
+            evt = active_stt.stream_step(audio_chunk, state, is_last=is_last)
         except StreamingKVOverflowError:
             # 35 轮加了滑窗,理论上永不触发。真触发了说明阈值算错或滑窗有
             # off-by-one,优雅 finalize 比丢 chunk 强。不调坏掉的 overlay。
@@ -588,10 +614,26 @@ class WhisperInput:
         if evt.is_final:
             self._finalize_stream_session()
 
+    def _close_active_stream_state(self) -> None:
+        """释放当前活跃流式会话资源(幂等)。"""
+        with self._stream_lock:
+            state = self._stream_state
+            stream_stt = self._stream_stt
+            self._stream_state = None
+            self._stream_stt = None
+        if state is None:
+            return
+        active_stt = stream_stt if stream_stt is not None else self.stt
+        close_fn = getattr(active_stt, "close_stream_state", None)
+        if callable(close_fn):
+            try:
+                close_fn(state)
+            except Exception:
+                logger.warning("stream_close_failed", exc_info=True)
+
     def _finalize_stream_session(self) -> None:
         """流式 session 结束:清状态 + 恢复浮窗 ready。"""
-        self._stream_state = None
-        self._stream_stt = None
+        self._close_active_stream_state()
         self._reset_stream_accumulator()
         self._stream_emitted_text = ""
         self._processing = False
@@ -611,6 +653,8 @@ class WhisperInput:
         """启动事件 worker 线程。"""
         if self._worker_thread is not None:
             return
+        with self._stream_lock:
+            self._stopping = False
         self._worker_thread = threading.Thread(
             target=self._worker_loop,
             name="daobidao-event-worker",
@@ -620,11 +664,15 @@ class WhisperInput:
 
     def stop_worker(self, timeout: float = 2.0) -> None:
         """通知 worker 退出并等待结束。"""
+        with self._stream_lock:
+            self._stopping = True
         if self._worker_thread is None:
+            self._close_active_stream_state()
             return
         self._event_queue.put(self._worker_sentinel)
         self._worker_thread.join(timeout=timeout)
         self._worker_thread = None
+        self._close_active_stream_state()
 
     def _current_engine(self) -> str:
         """返回当前活跃 STT 实例的引擎名（严格匹配，避免 MagicMock 误判）。"""
@@ -689,7 +737,6 @@ class WhisperInput:
                     api_key=cloud_cfg.get("api_key"),
                     model=cloud_cfg.get("model"),
                     timeout_s=cloud_cfg.get("timeout_s"),
-                    api_style=cloud_cfg.get("api_style"),
                     language_mode=qw_cfg.get("language_mode"),
                     hotwords=qw_cfg.get("hotwords"),
                 )
@@ -993,7 +1040,6 @@ class WhisperInput:
                                 api_key=latest_cloud.get("api_key"),
                                 model=latest_cloud.get("model"),
                                 timeout_s=latest_cloud.get("timeout_s"),
-                                api_style=latest_cloud.get("api_style"),
                                 language_mode=latest_qw.get(
                                     "language_mode", "mixed"
                                 ),

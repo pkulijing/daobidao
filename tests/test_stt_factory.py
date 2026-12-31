@@ -28,16 +28,19 @@ def test_create_cloud_returns_cloud_stt():
     stt = create_stt(
         "cloud",
         {
-            "base_url": "https://api.groq.com/openai/v1",
-            "api_key": "gsk-abc",
-            "model": "whisper-large-v3-turbo",
+            "base_url": "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1",
+            "api_key": "sk-abc",
+            "model": "qwen-audio-4-asr",
             "hotwords": ["daobidao"],
         },
     )
     assert isinstance(stt, CloudASRSTT)
-    assert stt.config.base_url == "https://api.groq.com/openai/v1"
-    assert stt.config.model == "whisper-large-v3-turbo"
+    assert stt.config.base_url == (
+        "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1"
+    )
+    assert stt.config.model == "qwen-audio-4-asr"
     assert stt.config.hotwords == ["daobidao"]
+    assert stt.supports_streaming is True
 
 
 def test_create_stt_unknown_engine_raises():

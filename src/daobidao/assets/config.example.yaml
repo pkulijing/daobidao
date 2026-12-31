@@ -32,15 +32,13 @@ qwen3:
   # 自定义热词(用于引导专有名词识别)
   hotwords: []
 
-# 云端语音识别 API 配置 (engine: cloud 时生效)
-# 支持阿里云百炼 qwen-audio-4-asr / qwen3-asr-flash 或任意 OpenAI 兼容语音转写接口
+# 阿里云百炼语音识别 API 配置 (engine: cloud 时生效)
+# 支持 qwen-audio-3.1-asr-flash / qwen-audio-4-asr，流式与非流式自动匹配对应模型
 cloud:
-  base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  base_url: "https://dashscope.aliyuncs.com/api/v1"
   api_key: ""
-  model: "qwen3-asr-flash"
+  model: "qwen-audio-3.1-asr-flash"
   timeout_s: 15.0
-  # auto (自动识别) / chat_completions / dashscope_native / audio_transcriptions
-  api_style: "auto"
 
 # 文本后处理(ITN 数字转换 / 中英空格 / 大小写 / 替换词典)
 postprocess:

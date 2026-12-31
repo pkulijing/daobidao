@@ -383,35 +383,37 @@
     </div>
   </div>
 
-  <!-- 云端语音识别 API -->
+  <!-- 阿里云百炼语音识别 API -->
   <div class="card" id="cloud_stt_card">
     <div class="card-title">
-      <span data-i18n="settings.cloud_stt">云端语音识别 API</span>
+      <span data-i18n="settings.cloud_stt">阿里云百炼语音识别</span>
       <span class="badge-active" id="cloud_active_badge" style="display:none;"
         data-i18n="settings.cloud_active_badge">当前使用</span>
     </div>
     <div class="setting-row">
       <div>
         <div class="setting-label" data-i18n="settings.cloud_base_url">Base URL</div>
-        <div class="setting-desc" data-i18n="settings.cloud_base_url_desc">兼容阿里云百炼 DashScope 或 OpenAI 语音转写接口</div>
+        <div class="setting-desc" data-i18n="settings.cloud_base_url_desc">默认 https://dashscope.aliyuncs.com/api/v1，也可填写业务空间 *.maas.aliyuncs.com 地址</div>
       </div>
       <input type="text" id="cloud_base_url" class="text-input"
-        placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
+        placeholder="https://dashscope.aliyuncs.com/api/v1">
     </div>
     <div class="setting-row">
       <div>
         <div class="setting-label" data-i18n="settings.cloud_api_key">API Key</div>
-        <div class="setting-desc" data-i18n="settings.cloud_api_key_desc">填入云端服务商提供的密钥</div>
+        <div class="setting-desc" data-i18n="settings.cloud_api_key_desc">填入阿里云百炼平台提供的 API Key</div>
       </div>
       <input type="password" id="cloud_api_key" class="text-input" autocomplete="off">
     </div>
     <div class="setting-row">
       <div>
-        <div class="setting-label" data-i18n="settings.cloud_model">模型名称</div>
-        <div class="setting-desc" data-i18n="settings.cloud_model_desc">如 qwen-audio-4-asr / qwen3-asr-flash / whisper-large-v3-turbo</div>
+        <div class="setting-label" data-i18n="settings.cloud_model">识别模型</div>
+        <div class="setting-desc" data-i18n="settings.cloud_model_desc">流式与非流式自动匹配对应版本</div>
       </div>
-      <input type="text" id="cloud_model" class="text-input"
-        placeholder="qwen3-asr-flash">
+      <select id="cloud_model">
+        <option value="qwen-audio-3.1-asr-flash" data-i18n="settings.cloud_model_3_1">Qwen-Audio 3.1 Flash（快速、推荐）</option>
+        <option value="qwen-audio-4-asr" data-i18n="settings.cloud_model_4">Qwen-Audio 4（旗舰、更准）</option>
+      </select>
     </div>
     <div class="setting-row">
       <div>
@@ -427,7 +429,7 @@
       </div>
     </div>
     <div class="notice" data-i18n="settings.cloud_notice">
-      云端模式松手后上传识别（非流式），本机零 CPU/GPU 占用；复用下方语种策略与热词。
+      阿里云百炼千问语音支持按上方「流式识别」开关自由切换实时流式与非流式；本机零 CPU/GPU 占用，复用下方语种策略与热词。
     </div>
   </div>
 
@@ -819,10 +821,17 @@ async function loadConfig() {
     document.getElementById('stt_variant').value = variant;
     var cloud = config.cloud || {};
     document.getElementById('cloud_base_url').value =
-      cloud.base_url || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+      cloud.base_url || 'https://dashscope.aliyuncs.com/api/v1';
     document.getElementById('cloud_api_key').value = cloud.api_key || '';
-    document.getElementById('cloud_model').value =
-      cloud.model || 'qwen3-asr-flash';
+    var rawCloudModel = String(
+      cloud.model == null ? '' : cloud.model
+    ).trim().toLowerCase();
+    var normalizedCloudModel =
+      rawCloudModel === 'qwen-audio-4-asr'
+      || rawCloudModel.startsWith('qwen-audio-4-asr-')
+        ? 'qwen-audio-4-asr'
+        : 'qwen-audio-3.1-asr-flash';
+    document.getElementById('cloud_model').value = normalizedCloudModel;
     document.getElementById('cloud_timeout_s').value =
       cloud.timeout_s !== undefined ? cloud.timeout_s : 15.0;
     _applyEngineUI(engine);
@@ -1093,8 +1102,6 @@ function _applyEngineUI(engine) {
   if (badge) badge.style.display = isCloud ? '' : 'none';
   var varRow = document.getElementById('row_stt_variant');
   if (varRow) varRow.classList.toggle('inactive-row', isCloud);
-  var streamRow = document.getElementById('row_streaming_mode');
-  if (streamRow) streamRow.classList.toggle('inactive-row', isCloud);
 }
 
 function _setEngineControlsDisabled(disabled) {
@@ -1200,7 +1207,7 @@ async function switchEngine(targetEngine) {
   if (targetEngine === 'cloud') {
     var baseUrl = document.getElementById('cloud_base_url').value.trim();
     var apiKey = document.getElementById('cloud_api_key').value.trim();
-    var model = document.getElementById('cloud_model').value.trim();
+    var model = document.getElementById('cloud_model').value;
     var rawTimeout = parseFloat(
       document.getElementById('cloud_timeout_s').value
     );
@@ -1266,7 +1273,8 @@ async function testCloudSttConnection() {
       body: JSON.stringify({
         base_url: document.getElementById('cloud_base_url').value.trim(),
         api_key: document.getElementById('cloud_api_key').value.trim(),
-        model: document.getElementById('cloud_model').value.trim(),
+        model: document.getElementById('cloud_model').value,
+        streaming_mode: document.getElementById('qwen3_streaming_mode').checked,
         timeout_s: parseFloat(
           document.getElementById('cloud_timeout_s').value
         ) || 15.0,
@@ -1457,7 +1465,7 @@ function bindAutoSave() {
     saveSetting('cloud.api_key', this.value.trim());
   });
   document.getElementById('cloud_model').addEventListener('change', function() {
-    saveSetting('cloud.model', this.value.trim());
+    saveSetting('cloud.model', this.value);
   });
   document.getElementById('cloud_timeout_s').addEventListener('change', function() {
     var val = parseFloat(this.value);

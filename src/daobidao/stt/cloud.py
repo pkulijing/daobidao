@@ -1,17 +1,11 @@
-"""Cloud ASR backend supporting DashScope and OpenAI-compatible endpoints.
+"""Alibaba Cloud Bailian (DashScope) Qwen-Audio ASR backend.
 
-Uses Python stdlib only (``urllib.request``, ``json``, ``wave``, ``base64``) —
-zero extra dependencies.
-
-Supports three wire protocols (auto-detected by ``base_url`` / ``model``):
-  1. ``chat_completions`` (``POST {base_url}/chat/completions``, JSON with
-     ``input_audio``) — used by DashScope ``qwen3-asr-flash`` and multimodal
-     chat-audio models.
-  2. ``dashscope_native`` (``POST .../api/v1/services/aigc/multimodal-generation/generation``,
-     JSON with ``input.messages`` and ``parameters``) — used by DashScope
-     ``qwen-audio-4-asr``, ``qwen-audio-3.x-asr-flash``, and native endpoints.
-  3. ``audio_transcriptions`` (``POST {base_url}/audio/transcriptions``,
-     ``multipart/form-data``) — used by OpenAI, Groq, SiliconFlow, etc.
+Uses a single unified protocol pair for both supported model presets
+(``qwen-audio-3.1-asr-flash`` and ``qwen-audio-4-asr``):
+  - Offline (non-streaming): DashScope native HTTP
+    (``POST .../api/v1/services/aigc/multimodal-generation/generation``)
+  - Streaming: DashScope inference WebSocket
+    (``wss://.../api-ws/v1/inference`` via :mod:`daobidao.stt.cloud_stream`)
 """
 
 from __future__ import annotations
@@ -24,83 +18,105 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 import wave
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from daobidao.logger import get_logger
 from daobidao.postprocess.pipeline import normalize_hotwords_list
-from daobidao.stt.base import BaseSTT
+from daobidao.stt.base import BaseSTT, StreamEvent
+from daobidao.stt.cloud_stream import (
+    CLOUD_STREAMING_CHUNK_SAMPLES,
+    DASHSCOPE_NATIVE_SUFFIX,
+    DASHSCOPE_WS_INFERENCE_PATH,
+    CloudStreamSession,
+    build_dashscope_ws_url,
+    probe_cloud_streaming,
+)
 
 logger = get_logger(__name__)
 
-DEFAULT_CLOUD_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-DEFAULT_CLOUD_MODEL = "qwen3-asr-flash"
+
+@dataclass(frozen=True)
+class BailianModelProfile:
+    """Explicit offline/streaming model pair for a Bailian Qwen-Audio preset."""
+
+    id: str
+    offline_model: str
+    streaming_model: str
+
+
+BAILIAN_MODEL_PROFILES: dict[str, BailianModelProfile] = {
+    "qwen-audio-3.1-asr-flash": BailianModelProfile(
+        id="qwen-audio-3.1-asr-flash",
+        offline_model="qwen-audio-3.1-asr-flash",
+        streaming_model="qwen-audio-3.1-asr-flash-streaming",
+    ),
+    "qwen-audio-4-asr": BailianModelProfile(
+        id="qwen-audio-4-asr",
+        offline_model="qwen-audio-4-asr",
+        streaming_model="qwen-audio-4-asr-streaming",
+    ),
+}
+
+DEFAULT_CLOUD_BASE_URL = "https://dashscope.aliyuncs.com/api/v1"
+DEFAULT_CLOUD_MODEL = "qwen-audio-3.1-asr-flash"
 DEFAULT_CLOUD_TIMEOUT_S = 15.0
-VALID_API_STYLES: tuple[str, ...] = (
-    "auto",
-    "chat_completions",
-    "dashscope_native",
-    "audio_transcriptions",
-)
 _VALID_LANGUAGE_MODES: tuple[str, ...] = ("mixed", "auto", "zh", "en")
 _MIN_AUDIO_SEC = 0.1
-_DASHSCOPE_NATIVE_SUFFIX = "/services/aigc/multimodal-generation/generation"
-_DASHSCOPE_NATIVE_PATH = f"/api/v1{_DASHSCOPE_NATIVE_SUFFIX}"
-_DASHSCOPE_NATIVE_MODEL_PREFIXES: tuple[str, ...] = (
-    "qwen-audio-4-",
-    "qwen-audio-3.",
-)
-_DASHSCOPE_EXACT_HOSTS: tuple[str, ...] = (
-    "dashscope.aliyuncs.com",
-    "dashscope-intl.aliyuncs.com",
-)
-_CHAT_AUDIO_MODEL_TOKENS: tuple[str, ...] = (
-    "qwen3-asr",
-    "qwen-audio",
-    "qwen2-audio",
-    "qwen2.5-omni",
-    "qwen3-omni",
-    "audio-preview",
-    "gemini",
-)
-_QWEN_ASR_CHAT_TOKENS: tuple[str, ...] = (
-    "qwen3-asr",
-    "qwen-audio",
-    "qwen2-audio",
-)
+_DASHSCOPE_NATIVE_PATH = f"/api/v1{DASHSCOPE_NATIVE_SUFFIX}"
 
 
-_DASHSCOPE_HOST_SUBDOMAINS: tuple[str, ...] = (
-    ".dashscope.aliyuncs.com",
-    ".dashscope-intl.aliyuncs.com",
-    ".maas.aliyuncs.com",
-)
+def normalize_cloud_model(raw: str | None) -> str:
+    """Normalize any model string to a supported Bailian preset ID."""
+    if raw is None:
+        return DEFAULT_CLOUD_MODEL
+    ml = str(raw).strip().lower()
+    if ml == "qwen-audio-4-asr" or ml.startswith("qwen-audio-4-asr-"):
+        return "qwen-audio-4-asr"
+    if ml == "qwen-audio-3.1-asr-flash" or ml.startswith(
+        "qwen-audio-3.1-asr-flash-"
+    ):
+        return "qwen-audio-3.1-asr-flash"
+    return DEFAULT_CLOUD_MODEL
 
 
-def _is_dashscope_host(host: str) -> bool:
-    return host in _DASHSCOPE_EXACT_HOSTS or host.endswith(
-        _DASHSCOPE_HOST_SUBDOMAINS
+def get_model_profile(model: str | None) -> BailianModelProfile:
+    """Return the :class:`BailianModelProfile` for ``model``."""
+    return BAILIAN_MODEL_PROFILES[normalize_cloud_model(model)]
+
+
+def build_dashscope_native_url(base_url: str) -> str:
+    """Build the DashScope native multimodal-generation HTTP endpoint URL."""
+    base = (base_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    if (
+        not base
+        or parsed.scheme not in ("http", "https", "ws", "wss")
+        or not parsed.netloc
+    ):
+        raise ValueError("base_url must be a valid http(s)/ws(s) URL")
+
+    http_scheme = "https" if parsed.scheme in ("https", "wss") else "http"
+    path = parsed.path.rstrip("/")
+    if not path.endswith(DASHSCOPE_NATIVE_SUFFIX):
+        for suffix in (
+            "/compatible-mode/v1",
+            "/api/v1",
+            DASHSCOPE_WS_INFERENCE_PATH,
+            "/api-ws/v1/realtime",
+        ):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)]
+                break
+        path = f"{path}{_DASHSCOPE_NATIVE_PATH}"
+    return urllib.parse.urlunparse(
+        (http_scheme, parsed.netloc, path, "", "", "")
     )
 
 
-def _is_dashscope_native_model(model: str) -> bool:
-    return model.lower().startswith(_DASHSCOPE_NATIVE_MODEL_PREFIXES)
-
-
-def _build_dashscope_native_url(base_url: str) -> str:
-    base = base_url.strip().rstrip("/")
-    if base.endswith(_DASHSCOPE_NATIVE_SUFFIX):
-        return base
-    for suffix in ("/compatible-mode/v1", "/api/v1"):
-        if base.endswith(suffix):
-            return f"{base[: -len(suffix)]}{_DASHSCOPE_NATIVE_PATH}"
-    return f"{base}{_DASHSCOPE_NATIVE_PATH}"
-
-
 class CloudHTTPError(RuntimeError):
-    """HTTP error raised by a cloud ASR endpoint with formatted detail."""
+    """HTTP error raised by the DashScope endpoint with formatted detail."""
 
     def __init__(self, status_code: int, reason: str, raw_body: bytes = b""):
         self.status_code = status_code
@@ -112,13 +128,12 @@ class CloudHTTPError(RuntimeError):
 
 @dataclass
 class CloudASRConfig:
-    """Configuration for the cloud ASR backend."""
+    """Configuration for the Bailian Qwen-Audio ASR backend."""
 
     base_url: str = DEFAULT_CLOUD_BASE_URL
     api_key: str = ""
     model: str = DEFAULT_CLOUD_MODEL
     timeout_s: float = DEFAULT_CLOUD_TIMEOUT_S
-    api_style: str = "auto"
     language_mode: str = "mixed"
     hotwords: list[str] = field(default_factory=list)
 
@@ -135,13 +150,7 @@ class CloudASRConfig:
 
         raw_base_url = d.get("base_url", DEFAULT_CLOUD_BASE_URL)
         raw_api_key = d.get("api_key", "")
-        raw_model = d.get("model", DEFAULT_CLOUD_MODEL)
-        raw_style = d.get("api_style", "auto")
         raw_lang = d.get("language_mode", "mixed")
-
-        style = "auto" if raw_style is None else str(raw_style).strip().lower()
-        if style not in VALID_API_STYLES:
-            style = "auto"
 
         lang = "mixed" if raw_lang is None else str(raw_lang).strip().lower()
         if lang not in _VALID_LANGUAGE_MODES:
@@ -154,53 +163,11 @@ class CloudASRConfig:
                 else str(raw_base_url).strip()
             ),
             api_key="" if raw_api_key is None else str(raw_api_key).strip(),
-            model=(
-                DEFAULT_CLOUD_MODEL
-                if raw_model is None
-                else str(raw_model).strip()
-            ),
+            model=normalize_cloud_model(d.get("model")),
             timeout_s=min(120.0, max(1.0, timeout)),
-            api_style=style,
             language_mode=lang,
             hotwords=normalize_hotwords_list(d.get("hotwords")),
         )
-
-
-def _resolve_api_style_and_url(cfg: CloudASRConfig) -> tuple[str, str]:
-    """Return ``(api_style, endpoint_url)`` for ``cfg``."""
-    base = cfg.base_url.strip().rstrip("/")
-    model = cfg.model.strip()
-    if not base or not model:
-        raise ValueError("base_url and model are required")
-
-    if base.endswith(_DASHSCOPE_NATIVE_SUFFIX):
-        return "dashscope_native", base
-    if base.endswith("/chat/completions"):
-        return "chat_completions", base
-    if base.endswith("/audio/transcriptions"):
-        return "audio_transcriptions", base
-    if cfg.api_style == "dashscope_native":
-        return "dashscope_native", _build_dashscope_native_url(base)
-    if cfg.api_style == "chat_completions":
-        return "chat_completions", f"{base}/chat/completions"
-    if cfg.api_style == "audio_transcriptions":
-        return "audio_transcriptions", f"{base}/audio/transcriptions"
-
-    host = (urllib.parse.urlparse(base).hostname or "").lower()
-    model_l = model.lower()
-    if _is_dashscope_host(host) and (
-        base.endswith("/api/v1") or _is_dashscope_native_model(model_l)
-    ):
-        return "dashscope_native", _build_dashscope_native_url(base)
-    if _is_dashscope_native_model(model_l) and base.endswith(
-        ("/compatible-mode/v1", "/api/v1")
-    ):
-        return "dashscope_native", _build_dashscope_native_url(base)
-    if _is_dashscope_host(host) or any(
-        tok in model_l for tok in _CHAT_AUDIO_MODEL_TOKENS
-    ):
-        return "chat_completions", f"{base}/chat/completions"
-    return "audio_transcriptions", f"{base}/audio/transcriptions"
 
 
 def _format_http_error_parts(
@@ -246,12 +213,6 @@ def _format_http_error(exc: urllib.error.HTTPError) -> str:
     return _format_http_error_parts(exc.code, exc.reason, raw_bytes)
 
 
-def _http_error_to_cloud_error(exc: urllib.error.HTTPError) -> CloudHTTPError:
-    """Read and close ``exc`` once, returning a ``CloudHTTPError``."""
-    raw_bytes = _read_and_close_http_error(exc)
-    return CloudHTTPError(exc.code, exc.reason, raw_bytes)
-
-
 def _is_dashscope_no_words_error(raw_bytes: bytes) -> bool:
     """Return True when DashScope native reports silence (no words)."""
     if not raw_bytes:
@@ -289,10 +250,8 @@ def _wav_sample_rate(wav_data: bytes, default: int = 16000) -> int:
         return default
 
 
-def _extract_chat_content(raw: dict) -> str:
-    """Extract transcription text from a chat completions JSON response."""
-    if not isinstance(raw, dict):
-        raise ValueError("unexpected chat completions response type")
+def _extract_choices_content(raw: dict) -> str:
+    """Extract transcription text from an ``output.choices`` payload."""
     choices = raw.get("choices") or []
     if not isinstance(choices, list) or not choices:
         raise ValueError("empty choices in cloud ASR response")
@@ -320,196 +279,6 @@ def _extract_chat_content(raw: dict) -> str:
         ]
         return "".join(parts).strip()
     raise ValueError("unexpected content type in cloud ASR response")
-
-
-def _transcribe_chat_completions(
-    wav_data: bytes, url: str, cfg: CloudASRConfig
-) -> str:
-    b64 = base64.b64encode(wav_data).decode("ascii")
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    model_l = cfg.model.lower()
-    is_qwen_asr_chat = _is_dashscope_host(host) or any(
-        tok in model_l for tok in _QWEN_ASR_CHAT_TOKENS
-    )
-
-    if is_qwen_asr_chat:
-        messages: list[dict[str, object]] = []
-        if cfg.hotwords:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": [
-                        {"type": "text", "text": ", ".join(cfg.hotwords)}
-                    ],
-                }
-            )
-        messages.append(
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "input_audio",
-                        "input_audio": {"data": f"data:audio/wav;base64,{b64}"},
-                    }
-                ],
-            }
-        )
-        base_payload: dict[str, object] = {
-            "model": cfg.model,
-            "stream": False,
-            "messages": messages,
-        }
-        extra: dict[str, object] = (
-            {"asr_options": {"language": cfg.language_mode}}
-            if cfg.language_mode in ("zh", "en")
-            else {}
-        )
-    else:
-        sys_parts = [
-            (
-                "Transcribe the speech accurately. "
-                "Output ONLY the transcription text."
-            )
-        ]
-        if cfg.language_mode in ("zh", "en"):
-            sys_parts.append(f"Primary language: {cfg.language_mode}.")
-        if cfg.hotwords:
-            sys_parts.append(
-                f"Preferred terms/hotwords: {', '.join(cfg.hotwords)}."
-            )
-        messages = [
-            {"role": "system", "content": " ".join(sys_parts)},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Transcribe this audio."},
-                    {
-                        "type": "input_audio",
-                        "input_audio": {"data": b64, "format": "wav"},
-                    },
-                ],
-            },
-        ]
-        base_payload = {
-            "model": cfg.model,
-            "temperature": 0.0,
-            "stream": False,
-            "messages": messages,
-        }
-        extra = {}
-
-    headers = {"Content-Type": "application/json"}
-    if cfg.api_key:
-        headers["Authorization"] = f"Bearer {cfg.api_key}"
-
-    started = time.monotonic()
-
-    def _post_json(payload: dict[str, object], timeout: float) -> dict:
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
-    if extra:
-        try:
-            raw = _post_json({**base_payload, **extra}, timeout=cfg.timeout_s)
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (400, 422):
-                raise
-            remaining = cfg.timeout_s - (time.monotonic() - started)
-            if remaining <= 0.05:
-                raise
-            exc.close()
-            logger.debug("cloud_asr_retry_without_asr_options", status=exc.code)
-            raw = _post_json(base_payload, timeout=remaining)
-    else:
-        raw = _post_json(base_payload, timeout=cfg.timeout_s)
-
-    return _extract_chat_content(raw)
-
-
-def _encode_multipart(
-    fields: list[tuple[str, str]],
-    files: list[tuple[str, str, str, bytes]],
-) -> tuple[bytes, str]:
-    """Encode ``multipart/form-data`` request body using stdlib only."""
-    boundary = f"----daobidao{uuid.uuid4().hex}"
-    boundary_b = boundary.encode("ascii")
-    chunks: list[bytes] = []
-
-    for name, value in fields:
-        chunks.append(b"--" + boundary_b + b"\r\n")
-        chunks.append(
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
-        )
-        chunks.append(value.encode("utf-8") + b"\r\n")
-
-    for name, filename, content_type, data in files:
-        chunks.append(b"--" + boundary_b + b"\r\n")
-        chunks.append(
-            (
-                f'Content-Disposition: form-data; name="{name}"; '
-                f'filename="{filename}"\r\n'
-                f"Content-Type: {content_type}\r\n\r\n"
-            ).encode()
-        )
-        chunks.append(data + b"\r\n")
-
-    chunks.append(b"--" + boundary_b + b"--\r\n")
-    content_type_header = f"multipart/form-data; boundary={boundary}"
-    return b"".join(chunks), content_type_header
-
-
-def _transcribe_audio_endpoint(
-    wav_data: bytes, url: str, cfg: CloudASRConfig
-) -> str:
-    fields: list[tuple[str, str]] = [
-        ("model", cfg.model),
-        ("response_format", "json"),
-    ]
-    if cfg.language_mode in ("zh", "en"):
-        fields.append(("language", cfg.language_mode))
-    if cfg.hotwords:
-        fields.append(("prompt", ", ".join(cfg.hotwords)))
-
-    body, content_type = _encode_multipart(
-        fields,
-        [("file", "audio.wav", "audio/wav", wav_data)],
-    )
-    headers = {"Content-Type": content_type}
-    if cfg.api_key:
-        headers["Authorization"] = f"Bearer {cfg.api_key}"
-
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=cfg.timeout_s) as resp:
-        text = resp.read().decode("utf-8")
-
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return text.strip()
-
-    if isinstance(data, dict):
-        if "text" in data:
-            return str(data["text"] or "").strip()
-        if "choices" in data:
-            return _extract_chat_content(data)
-        err = data.get("error")
-        if isinstance(err, dict) and err.get("message"):
-            raise ValueError(str(err["message"]).strip()[:200])
-        if data.get("message"):
-            raise ValueError(str(data["message"]).strip()[:200])
-        raise ValueError("missing text/choices in cloud ASR JSON response")
-    raise ValueError("unexpected JSON response from cloud ASR endpoint")
 
 
 def _extract_dashscope_native_content(raw: dict) -> str:
@@ -540,7 +309,7 @@ def _extract_dashscope_native_content(raw: dict) -> str:
                 "unexpected output type in dashscope native response"
             )
         if "choices" in output:
-            return _extract_chat_content(output)
+            return _extract_choices_content(output)
         out_text = output.get("text")
         if isinstance(out_text, str):
             saw_text_str = True
@@ -560,7 +329,11 @@ def _extract_dashscope_native_content(raw: dict) -> str:
 
 
 def _transcribe_dashscope_native(
-    wav_data: bytes, url: str, cfg: CloudASRConfig
+    wav_data: bytes,
+    url: str,
+    cfg: CloudASRConfig,
+    *,
+    model_name: str,
 ) -> str:
     b64 = base64.b64encode(wav_data).decode("ascii")
     messages: list[dict[str, object]] = []
@@ -587,7 +360,7 @@ def _transcribe_dashscope_native(
 
     def _post_json(params: dict[str, object], timeout: float) -> dict:
         payload: dict[str, object] = {
-            "model": cfg.model,
+            "model": model_name,
             "input": {"messages": messages},
             "parameters": params,
         }
@@ -643,18 +416,6 @@ def _transcribe_dashscope_native(
     return _extract_dashscope_native_content(raw)
 
 
-def _transcribe_wav(wav_data: bytes, cfg: CloudASRConfig) -> tuple[str, str]:
-    """Dispatch transcription and return ``(text, resolved_style)``."""
-    style, url = _resolve_api_style_and_url(cfg)
-    if style == "dashscope_native":
-        text = _transcribe_dashscope_native(wav_data, url, cfg)
-    elif style == "chat_completions":
-        text = _transcribe_chat_completions(wav_data, url, cfg)
-    else:
-        text = _transcribe_audio_endpoint(wav_data, url, cfg)
-    return text, style
-
-
 def _make_probe_wav(duration_s: float = 0.4, sample_rate: int = 16000) -> bytes:
     """Create a valid 16 kHz 16-bit mono PCM silence WAV for probing."""
     n_frames = int(sample_rate * duration_s)
@@ -668,9 +429,10 @@ def _make_probe_wav(duration_s: float = 0.4, sample_rate: int = 16000) -> bytes:
 
 
 class CloudASRSTT(BaseSTT):
-    """Cloud ASR backend using DashScope or OpenAI-compatible HTTP APIs."""
+    """Alibaba Cloud Bailian Qwen-Audio ASR backend (native HTTP + WS)."""
 
-    supports_streaming: ClassVar[bool] = False
+    supports_streaming: ClassVar[bool] = True
+    streaming_chunk_samples: ClassVar[int] = CLOUD_STREAMING_CHUNK_SAMPLES
     engine_name: ClassVar[str] = "cloud"
 
     def __init__(
@@ -680,7 +442,6 @@ class CloudASRSTT(BaseSTT):
         api_key: str = "",
         model: str = DEFAULT_CLOUD_MODEL,
         timeout_s: float = DEFAULT_CLOUD_TIMEOUT_S,
-        api_style: str = "auto",
         language_mode: str = "mixed",
         hotwords: list[str] | tuple[str, ...] | str = (),
     ):
@@ -690,7 +451,6 @@ class CloudASRSTT(BaseSTT):
                 "api_key": api_key,
                 "model": model,
                 "timeout_s": timeout_s,
-                "api_style": api_style,
                 "language_mode": language_mode,
                 "hotwords": hotwords,
             }
@@ -704,7 +464,6 @@ class CloudASRSTT(BaseSTT):
             api_key=cfg.api_key,
             model=cfg.model,
             timeout_s=cfg.timeout_s,
-            api_style=cfg.api_style,
             language_mode=cfg.language_mode,
             hotwords=cfg.hotwords,
         )
@@ -716,18 +475,16 @@ class CloudASRSTT(BaseSTT):
         api_key: str | None = None,
         model: str | None = None,
         timeout_s: float | None = None,
-        api_style: str | None = None,
         language_mode: str | None = None,
         hotwords: list[str] | tuple[str, ...] | str | None = None,
     ) -> None:
-        """Hot-update cloud ASR settings without recreating the backend."""
+        """Hot-update Bailian cloud ASR settings without recreating backend."""
         cur = self.config
         merged: dict[str, object] = {
             "base_url": cur.base_url if base_url is None else base_url,
             "api_key": cur.api_key if api_key is None else api_key,
             "model": cur.model if model is None else model,
             "timeout_s": cur.timeout_s if timeout_s is None else timeout_s,
-            "api_style": cur.api_style if api_style is None else api_style,
             "language_mode": (
                 cur.language_mode if language_mode is None else language_mode
             ),
@@ -743,6 +500,61 @@ class CloudASRSTT(BaseSTT):
             model=cfg.model,
         )
 
+    def init_stream_state(
+        self,
+        *,
+        replacement_keys: tuple[str, ...] = (),
+        sample_rate: int = 16000,
+    ) -> CloudStreamSession:
+        cfg = self.config
+        profile = get_model_profile(cfg.model)
+        ws_url = build_dashscope_ws_url(cfg.base_url)
+        session = CloudStreamSession(
+            ws_url=ws_url,
+            model=profile.streaming_model,
+            api_key=cfg.api_key,
+            sample_rate=sample_rate,
+            timeout_s=cfg.timeout_s,
+            language_mode=cfg.language_mode,
+            hotwords=cfg.hotwords,
+            replacement_keys=replacement_keys,
+        )
+        session.start()
+        return session
+
+    def stream_step(
+        self,
+        audio_chunk: Any,
+        state: CloudStreamSession,
+        is_last: bool,
+    ) -> StreamEvent:
+        state.feed_audio(audio_chunk)
+        if is_last:
+            min_samples = int(_MIN_AUDIO_SEC * state.sample_rate)
+            if state.total_samples < min_samples:
+                state.abort()
+                return StreamEvent(
+                    committed_delta="",
+                    pending_text="",
+                    is_final=True,
+                )
+            delta, _ = state.finish(timeout_s=min(self.config.timeout_s, 15.0))
+            return StreamEvent(
+                committed_delta=delta,
+                pending_text="",
+                is_final=True,
+            )
+        delta, pending = state.drain()
+        return StreamEvent(
+            committed_delta=delta,
+            pending_text=pending,
+            is_final=False,
+        )
+
+    def close_stream_state(self, state: Any) -> None:
+        if state is not None and hasattr(state, "abort"):
+            state.abort()
+
     def transcribe(self, wav_data: bytes) -> str:
         if not wav_data:
             return ""
@@ -750,30 +562,50 @@ class CloudASRSTT(BaseSTT):
         if dur is not None and dur < _MIN_AUDIO_SEC:
             return ""
         cfg = self.config
+        profile = get_model_profile(cfg.model)
+        url = build_dashscope_native_url(cfg.base_url)
         t0 = time.perf_counter()
-        try:
-            text, style = _transcribe_wav(wav_data, cfg)
-        except urllib.error.HTTPError as exc:
-            raise _http_error_to_cloud_error(exc) from exc
+        text = _transcribe_dashscope_native(
+            wav_data, url, cfg, model_name=profile.offline_model
+        )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
             "cloud_asr_transcribe_done",
-            model=cfg.model,
-            api_style=style,
+            model=profile.offline_model,
+            api_style="dashscope_native",
             elapsed_ms=elapsed_ms,
             text_length=len(text),
         )
         return text
 
 
-def probe_cloud_connection(cfg: CloudASRConfig) -> tuple[bool, str]:
-    """Send a tiny silence WAV to verify cloud ASR endpoint connectivity."""
-    if not cfg.base_url.strip() or not cfg.model.strip():
-        return False, "base_url and model are required"
+def probe_cloud_connection(
+    cfg: CloudASRConfig, *, streaming: bool = False
+) -> tuple[bool, str]:
+    """Send a tiny silence probe to verify Bailian ASR connectivity."""
+    if not cfg.base_url.strip():
+        return False, "base_url is required"
+    profile = get_model_profile(cfg.model)
+    if streaming:
+        try:
+            ws_url = build_dashscope_ws_url(cfg.base_url)
+        except ValueError as exc:
+            return False, str(exc)
+        return probe_cloud_streaming(
+            ws_url=ws_url,
+            model=profile.streaming_model,
+            api_key=cfg.api_key,
+            timeout_s=cfg.timeout_s,
+            language_mode=cfg.language_mode,
+            hotwords=cfg.hotwords,
+        )
     try:
-        text, style = _transcribe_wav(_make_probe_wav(), cfg)
+        url = build_dashscope_native_url(cfg.base_url)
+        text = _transcribe_dashscope_native(
+            _make_probe_wav(), url, cfg, model_name=profile.offline_model
+        )
     except urllib.error.HTTPError as exc:
         return False, _format_http_error(exc)
     except Exception as exc:
         return False, str(exc) or repr(exc)
-    return True, text or f"{cfg.model} ({style})"
+    return True, text or f"{profile.offline_model} (dashscope_native)"

@@ -395,6 +395,10 @@ class _SettingsHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": t("server.invalid_json")}, 400)
                 return
 
+        want_streaming = False
+        if "streaming_mode" in override:
+            want_streaming = bool(override.pop("streaming_mode"))
+
         config_mgr: ConfigManager = self.server.config_manager
         base_cfg = dict(config_mgr.get("cloud") or {})
         qw_cfg = dict(config_mgr.get("qwen3") or {})
@@ -412,7 +416,10 @@ class _SettingsHandler(BaseHTTPRequestHandler):
             base_cfg["api_key"] = ""
         base_cfg.update({k: v for k, v in override.items() if v is not None})
         cfg = CloudASRConfig.from_dict(base_cfg)
-        ok, message = probe_cloud_connection(cfg)
+        if want_streaming:
+            ok, message = probe_cloud_connection(cfg, streaming=True)
+        else:
+            ok, message = probe_cloud_connection(cfg)
         self._send_json({"ok": ok, "message": message})
 
     def _handle_stt_switch_status(self) -> None:

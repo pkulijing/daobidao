@@ -2,7 +2,7 @@
 
 当前引擎:
   - qwen3: Qwen3-ASR int8 ONNX (0.6B / 1.7B 两款 variant),默认 0.6B
-  - cloud: 云端 API (DashScope qwen3-asr-flash / OpenAI 兼容接口)
+  - cloud: 阿里云百炼 Qwen-Audio 3.1 / 4 (dashscope_native + dashscope_ws_inference)
 
 **懒加载原则**:本包的 __init__.py 刻意不做任何 eager 导入 —— numpy /
 onnxruntime / modelscope / tokenizers 的 import 成本留给真正需要推理时再

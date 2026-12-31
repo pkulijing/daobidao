@@ -63,6 +63,8 @@ class StreamEvent:
 class BaseSTT(ABC):
     # 默认不支持流式;子类按需覆盖为 True 并实现下面两个方法
     supports_streaming: ClassVar[bool] = False
+    # 编排层累积多少采样再触发一次 stream_step(默认 2s,云端实时流可设更小如 100ms)
+    streaming_chunk_samples: ClassVar[int] = STREAMING_CHUNK_SAMPLES
 
     @abstractmethod
     def load(self) -> None:
@@ -109,3 +111,10 @@ class BaseSTT(ABC):
         子类若 supports_streaming=True 必须实现。
         """
         raise NotImplementedError
+
+    def close_stream_state(self, state: Any) -> None:
+        """在流式会话正常结束、异常中断或设备离线时释放底层资源。
+
+        默认空操作;持有网络连接/后台线程的后端(如云端 WebSocket)应覆盖。
+        """
+        return None

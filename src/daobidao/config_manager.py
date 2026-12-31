@@ -42,11 +42,10 @@ DEFAULT_CONFIG = {
         "hotwords": [],  # 自定义热词列表
     },
     "cloud": {
-        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "base_url": "https://dashscope.aliyuncs.com/api/v1",
         "api_key": "",
-        "model": "qwen3-asr-flash",
+        "model": "qwen-audio-3.1-asr-flash",
         "timeout_s": 15.0,
-        "api_style": "auto",  # "auto" | "chat_completions" | "dashscope_native" | "audio_transcriptions"
     },
     "postprocess": {
         "itn_enabled": True,  # 中文数字转阿拉伯数字 (一二三 -> 123)
@@ -395,7 +394,7 @@ class ConfigManager:
             lines.append("  hotwords: []")
         lines.append("")
 
-        lines.append("# 云端语音识别 API 配置 (engine: cloud 时生效)")
+        lines.append("# 阿里云百炼语音识别 API 配置 (engine: cloud 时生效)")
         lines.append("cloud:")
         cloud = config.get("cloud") or {}
         raw_cloud_timeout = cloud.get("timeout_s", 15.0)
@@ -411,11 +410,10 @@ class ConfigManager:
         raw_cloud_base_url = cloud.get("base_url")
         raw_cloud_api_key = cloud.get("api_key")
         raw_cloud_model = cloud.get("model")
-        raw_cloud_api_style = cloud.get("api_style")
         cloud_dumped = yaml.safe_dump(
             {
                 "base_url": (
-                    "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                    "https://dashscope.aliyuncs.com/api/v1"
                     if raw_cloud_base_url is None
                     else str(raw_cloud_base_url)
                 ),
@@ -423,16 +421,11 @@ class ConfigManager:
                     "" if raw_cloud_api_key is None else str(raw_cloud_api_key)
                 ),
                 "model": (
-                    "qwen3-asr-flash"
+                    "qwen-audio-3.1-asr-flash"
                     if raw_cloud_model is None
                     else str(raw_cloud_model)
                 ),
                 "timeout_s": cloud_timeout,
-                "api_style": (
-                    "auto"
-                    if raw_cloud_api_style is None
-                    else str(raw_cloud_api_style)
-                ),
             },
             allow_unicode=True,
             default_flow_style=False,

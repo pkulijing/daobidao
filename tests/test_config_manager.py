@@ -153,9 +153,14 @@ def test_generated_yaml_contains_key_sections(tmp_path):
     assert "model: qwen3.5:4b" in yaml_text
     assert "disable_thinking: true" in yaml_text
     assert "cloud:" in yaml_text
-    assert "model: qwen3-asr-flash" in yaml_text
-    assert "api_style: auto" in yaml_text
-    assert DEFAULT_CONFIG["cloud"]["model"] == "qwen3-asr-flash"
+    assert "model: qwen-audio-3.1-asr-flash" in yaml_text
+    assert "streaming_model:" not in yaml_text
+    assert "api_style:" not in yaml_text
+    assert (
+        DEFAULT_CONFIG["cloud"]["base_url"]
+        == "https://dashscope.aliyuncs.com/api/v1"
+    )
+    assert DEFAULT_CONFIG["cloud"]["model"] == "qwen-audio-3.1-asr-flash"
     assert DEFAULT_CONFIG["cloud"]["timeout_s"] == 15.0
     assert DEFAULT_CONFIG["postprocess"]["online_casing_dict"] is True
     assert DEFAULT_CONFIG["llm_polish"]["model"] == "qwen3.5:4b"
@@ -166,19 +171,23 @@ def test_save_reload_special_chars_in_cloud_config(tmp_path):
     cfg_path = tmp_path / "config.yaml"
     mgr = ConfigManager(config_path=str(cfg_path))
     mgr.set("engine", "cloud")
-    mgr.set("cloud.base_url", "https://proxy.example.com/v1")
+    mgr.set(
+        "cloud.base_url", "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1"
+    )
     mgr.set("cloud.api_key", 'sk-"cloud":456')
-    mgr.set("cloud.model", "qwen3-asr-flash")
+    mgr.set("cloud.model", "qwen-audio-4-asr")
     mgr.set("cloud.timeout_s", 22.5)
-    mgr.set("cloud.api_style", "chat_completions")
     mgr.save()
 
     mgr2 = ConfigManager(config_path=str(cfg_path))
     assert mgr2.get("engine") == "cloud"
-    assert mgr2.get("cloud.base_url") == "https://proxy.example.com/v1"
+    assert (
+        mgr2.get("cloud.base_url")
+        == "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1"
+    )
     assert mgr2.get("cloud.api_key") == 'sk-"cloud":456'
+    assert mgr2.get("cloud.model") == "qwen-audio-4-asr"
     assert mgr2.get("cloud.timeout_s") == 22.5
-    assert mgr2.get("cloud.api_style") == "chat_completions"
 
 
 def test_generated_yaml_handles_null_and_nan_cloud_fields(tmp_path):
@@ -188,17 +197,17 @@ def test_generated_yaml_handles_null_and_nan_cloud_fields(tmp_path):
     cfg["cloud"]["api_key"] = None
     cfg["cloud"]["model"] = None
     cfg["cloud"]["timeout_s"] = float("nan")
-    cfg["cloud"]["api_style"] = None
     yaml_text = mgr._generate_yaml(cfg)
     assert "api_key: ''" in yaml_text
-    assert "model: qwen3-asr-flash" in yaml_text
+    assert "model: qwen-audio-3.1-asr-flash" in yaml_text
     assert "timeout_s: 15.0" in yaml_text
-    assert "api_style: auto" in yaml_text
+    assert "api_style:" not in yaml_text
+    assert "streaming_model:" not in yaml_text
 
     # Outer cloud: null must not crash _generate_yaml
     cfg["cloud"] = None
     yaml_text_null = mgr._generate_yaml(cfg)
-    assert "model: qwen3-asr-flash" in yaml_text_null
+    assert "model: qwen-audio-3.1-asr-flash" in yaml_text_null
 
 
 def test_save_reload_special_chars_in_hotwords_and_replacements(tmp_path):

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from unittest.mock import MagicMock
 
@@ -670,4 +671,101 @@ def test_stream_step_finalizes_even_when_postprocessor_raises(
     wi._do_key_release()
     _drain_worker(wi)
     assert wi._processing is False
+    assert wi._stream_state is None
+
+
+def test_custom_streaming_chunk_samples_and_close_stream_state(
+    wi, fake_recorder, fake_stt_streaming
+):
+    from daobidao.recorder import MicUnavailableError
+
+    fake_stt_streaming.streaming_chunk_samples = 1600
+    fake_stt_streaming.stream_step = MagicMock(
+        return_value=StreamEvent(
+            committed_delta="", pending_text="", is_final=False
+        )
+    )
+    wi._do_key_press()
+    assert wi._stream_chunk_samples == 1600
+    fake_recorder.push(np.zeros(800, dtype=np.float32))
+    time.sleep(0.03)
+    assert fake_stt_streaming.stream_step.call_count == 0
+    fake_recorder.push(np.zeros(800, dtype=np.float32))
+    _drain_worker(wi)
+    assert fake_stt_streaming.stream_step.call_count == 1
+
+    # device_lost closes active stream state
+    wi._on_stream_status_signal("input overflow")
+    _drain_worker(wi)
+    assert fake_stt_streaming.close_stream_state.call_count == 1
+
+    # start_streaming failure also closes initialized state
+    def _boom(on_chunk):
+        raise MicUnavailableError("stream_error", "boom")
+
+    fake_recorder.start_streaming = _boom
+    wi._do_key_press()
+    assert fake_stt_streaming.close_stream_state.call_count == 2
+    assert wi._stream_state is None
+
+
+def test_stop_worker_does_not_pass_none_state_to_in_flight_stream_step(
+    wi, fake_recorder, fake_stt_streaming
+):
+    """stop_worker() 跨线程关闭会话时，不能让正在跑的 _do_stream_step 传入 None state。"""
+    seen_states: list[object] = []
+    initial_state = {"fake": "state"}
+
+    class _PreemptingSTT:
+        def __init__(self) -> None:
+            self.fired = False
+
+        def __bool__(self) -> bool:
+            if not self.fired:
+                self.fired = True
+                # 模拟 worker 刚通过 _stream_state 非空检查就被 stop_worker() 抢占清空
+                wi._close_active_stream_state()
+            return True
+
+        def stream_step(self, audio_chunk, state, is_last=False):
+            seen_states.append(state)
+            return StreamEvent(
+                committed_delta="", pending_text="", is_final=is_last
+            )
+
+        def close_stream_state(self, state):
+            fake_stt_streaming.close_stream_state(state)
+
+    wi._stream_state = initial_state
+    wi._stream_stt = _PreemptingSTT()
+    wi._do_stream_step(
+        np.zeros(STREAMING_CHUNK_SAMPLES, dtype=np.float32), True
+    )
+    assert seen_states == [initial_state]
+    assert wi._stream_state is None
+    fake_stt_streaming.close_stream_state.assert_called_once_with(initial_state)
+
+
+def test_do_key_press_closes_stream_state_if_stop_worker_called_during_init(
+    wi, fake_recorder, fake_stt_streaming
+):
+    """init_stream_state 尚未返回时调用 stop_worker()，新 state 须立刻关闭且不开录音。"""
+    init_entered = threading.Event()
+    release_init = threading.Event()
+    created_state = object()
+
+    def slow_init():
+        init_entered.set()
+        release_init.wait(timeout=2.0)
+        return created_state
+
+    fake_stt_streaming.init_stream_state = slow_init
+    t = threading.Thread(target=wi._do_key_press, daemon=True)
+    t.start()
+    assert init_entered.wait(timeout=1.0)
+    wi.stop_worker(timeout=0.1)
+    release_init.set()
+    t.join(timeout=1.0)
+    fake_stt_streaming.close_stream_state.assert_called_once_with(created_state)
+    assert fake_recorder.start_streaming_calls == 0
     assert wi._stream_state is None

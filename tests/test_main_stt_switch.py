@@ -202,9 +202,9 @@ def test_switch_engine_qwen3_to_cloud_and_configure_in_place(wi: WhisperInput):
         wi.on_config_changed(
             {
                 "engine": "cloud",
-                "cloud.base_url": "https://proxy.example.com/v1",
+                "cloud.base_url": "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1",
                 "cloud.api_key": "sk-live",
-                "cloud.model": "qwen3-asr-flash",
+                "cloud.model": "qwen-audio-3.1-asr-flash",
                 "cloud.timeout_s": 20.0,
             }
         )
@@ -292,9 +292,9 @@ def test_create_stt_engine_cloud_integration():
     from daobidao.stt.cloud import CloudASRSTT
 
     cloud_dict = {
-        "base_url": "https://proxy.example.com/v1",
+        "base_url": "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1",
         "api_key": "sk-test",
-        "model": "whisper-large-v3-turbo",
+        "model": "qwen-audio-4-asr",
     }
     config = {
         "engine": "cloud",
@@ -304,7 +304,8 @@ def test_create_stt_engine_cloud_integration():
     stt = create_stt_engine(config)
     assert isinstance(stt, CloudASRSTT)
     assert stt.engine_name == "cloud"
-    assert stt.supports_streaming is False
+    assert stt.supports_streaming is True
+    assert stt.config.model == "qwen-audio-4-asr"
     assert stt.config.language_mode == "en"
     assert stt.config.hotwords == ["Rust", "daobidao"]
     assert "hotwords" not in cloud_dict
